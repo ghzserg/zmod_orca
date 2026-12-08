@@ -1,6 +1,4 @@
-# Z-Mod Printer Agent
-
-<img src="https://raw.githubusercontent.com/ghzserg/zmod_orca/main/plugin.png" alt="Z-Mod" width="180" />
+Native OrcaSlicer integration for Flashforge printers running Z-Mod. Connect, monitor and control your printer directly over your local network using Moonraker.
 
 [Русский README](https://github.com/ghzserg/zmod_orca/blob/main/README_ru.md) · [Z-Mod documentation](https://wiki.zmod.link/) · [Report an issue](https://github.com/ghzserg/zmod_orca/issues)
 
