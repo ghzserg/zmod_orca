@@ -103,12 +103,6 @@ Direct external-spool control, the native storage tab, timelapse, additional fan
 
 Please include your printer model, OrcaSlicer version, Z-Mod version, plugin version, reproduction steps and relevant `[zmod]` log messages (remove API keys and passwords). To return to regular Moonraker Print Host operation, disable the experimental printer-agent setting.
 
-## Release build
-
-Tags `vX.Y.Z` build and test the plugin using the tag version, then create a draft GitHub Release. Local build: `python scripts/build_release.py v0.1.2`.
-
-Set `ORCA_PUBLISH_URL` to the connected Orca Cloud listing's workflow URL. Publish the draft to trigger OIDC publishing to Orca Cloud. For fully automatic releases, also set the repository secret `RELEASE_TOKEN` to a fine-grained GitHub token with Contents read/write for this repository only. No Orca Cloud token is needed.
-
 ## License
 
 [Apache License 2.0](https://github.com/ghzserg/zmod_orca/blob/main/LICENSE).
