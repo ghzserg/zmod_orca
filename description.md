@@ -85,7 +85,7 @@ Filament operations are asynchronous and allowed only while idle. Conflicting co
 
 Print startup uses the Z-Mod Moonraker API with `plateindex` and `tools` when needed. After a start timeout, success is reported only if Moonraker confirms that the exact uploaded file is printing. If the result cannot be confirmed, check the printer before trying again, especially if a 3MF is renamed after extraction.
 
-## Features depending on OrcaSlicer changes
+## Related OrcaSlicer changes
 
 The following improvements require an OrcaSlicer build containing the corresponding changes; they are not guaranteed in stock 2.5.3:
 
@@ -93,9 +93,10 @@ The following improvements require an OrcaSlicer build containing the correspond
 | --- | --- |
 | [#18224](https://github.com/OrcaSlicer/OrcaSlicer/pull/18224) | Filament mapping popup fix for single-extruder agents |
 | [#18225](https://github.com/OrcaSlicer/OrcaSlicer/pull/18225) | Relative upload directories such as `Models/PETG/Cube` |
+| [#18247](https://github.com/OrcaSlicer/OrcaSlicer/pull/18247) | Built-in Moonraker Printer Agent: start prints via `/printer/print/start` instead of `SDCARD_PRINT_FILE`, with a 120-second startup timeout (not required by Z-Mod Printer Agent) |
 | [#18248](https://github.com/OrcaSlicer/OrcaSlicer/pull/18248) | Measured chamber temperature and hiding Ext on Creator 5 / Pro and AD5X with IFS |
 
-Without these changes, the plugin retains the older Orca behavior. Chamber temperature target control is independent of the current-temperature display fix.
+Without the relevant changes, OrcaSlicer retains its older behavior. Chamber temperature target control is independent of the current-temperature display fix.
 
 Direct external-spool control, the native storage tab, timelapse, additional fan controls, and standalone hardware calibration are not implemented. Use the Z-Mod web interface or printer UI for those operations. Arbitrary G-code is not forwarded by the agent.
 
