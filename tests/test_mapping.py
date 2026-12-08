@@ -77,7 +77,7 @@ class MappingTests(unittest.TestCase):
         self.assertEqual(plugin.tools_parameter("[11]", {0}, slots), "12")
 
     def test_ifs_jacker_queries_two_digit_lanes(self):
-        client = plugin.Moonraker("localhost", 7125, False, "")
+        client = plugin.Moonraker("localhost", 7125, False)
         calls = []
 
         def request(method, path):
@@ -194,8 +194,21 @@ class PrintOptionsTests(unittest.TestCase):
 
 
 class UploadTests(unittest.TestCase):
+    def test_requests_without_authentication(self):
+        client = plugin.Moonraker("localhost", 7125, False)
+        conn = MagicMock()
+        conn.getresponse.return_value.status = 200
+        conn.getresponse.return_value.read.return_value = b'{"result":"ok"}'
+        with patch.object(client, "connection", return_value=conn):
+            self.assertEqual(client.request("GET", "/printer/objects/list"), "ok")
+            conn.request.assert_called_once_with("GET", "/printer/objects/list", body=None, headers={})
+            conn.request.reset_mock()
+            self.assertEqual(client.request("POST", "/printer/print/start", {"filename": "Cube.gcode"}), "ok")
+            conn.request.assert_called_once_with("POST", "/printer/print/start",
+                body=b'{"filename": "Cube.gcode"}', headers={"Content-Type": "application/json"})
+
     def test_multipart_relative_directory_and_confirmed_path(self):
-        client = plugin.Moonraker("localhost", 7125, False, "")
+        client = plugin.Moonraker("localhost", 7125, False)
         with tempfile.TemporaryDirectory() as root:
             path = os.path.join(root, "source")
             with open(path, "wb") as stream:
@@ -213,6 +226,8 @@ class UploadTests(unittest.TestCase):
                         result = client.upload(path, name, plate, plugin.queue.SimpleQueue(),
                                                threading.Event(), directory)
                     self.assertEqual(result, remote)
+                    self.assertEqual([call.args[0] for call in conn.putheader.call_args_list],
+                                     ["Content-Type", "Content-Length"])
                     body = b"".join(call.args[0] for call in conn.send.call_args_list)
                     self.assertIn(b'name="print"\r\n\r\nfalse', body)
                     self.assertIn(('filename="' + name + '"').encode(), body)
@@ -223,7 +238,7 @@ class UploadTests(unittest.TestCase):
                         self.assertNotIn(b'name="path"', body)
 
     def test_invalid_upload_paths_do_not_connect(self):
-        client = plugin.Moonraker("localhost", 7125, False, "")
+        client = plugin.Moonraker("localhost", 7125, False)
         with patch.object(client, "connection") as connect:
             for directory in ("/root", "../other", "x/../y", "x//y", "x/", "C:/x",
                               "x\\y", "x\r\ny", "x/.", " x", "x "):
@@ -233,7 +248,7 @@ class UploadTests(unittest.TestCase):
             connect.assert_not_called()
 
     def test_wrong_upload_response_is_rejected(self):
-        client = plugin.Moonraker("localhost", 7125, False, "")
+        client = plugin.Moonraker("localhost", 7125, False)
         with tempfile.TemporaryDirectory() as root:
             path = os.path.join(root, "source")
             with open(path, "wb") as stream:
@@ -317,16 +332,16 @@ class MonitorTests(unittest.TestCase):
         agent = plugin.ZModAgent()
         self.addCleanup(agent.on_unload)
         self.assertEqual(agent.get_camera_url(), "")
-        agent.client = plugin.Moonraker("192.0.2.1", 7125, False, "")
+        agent.client = plugin.Moonraker("192.0.2.1", 7125, False)
         agent.connected = True
         self.assertEqual(agent.get_camera_stream_mode(), plugin.pa.CameraStreamMode.HTTP)
         self.assertEqual(agent.get_camera_url(), "http://192.0.2.1/webcam/?action=stream")
-        agent.client = plugin.Moonraker("printer", 443, True, "")
+        agent.client = plugin.Moonraker("printer", 443, True)
         self.assertEqual(agent.get_camera_stream_mode(), plugin.pa.CameraStreamMode.HTTPS)
         self.assertEqual(agent.get_camera_url(), "https://printer:443/webcam/?action=stream")
 
     def test_metadata_cache(self):
-        client = plugin.Moonraker("localhost", 7125, False, "")
+        client = plugin.Moonraker("localhost", 7125, False)
         with patch.object(client, "request", return_value={"estimated_time": 60}) as request:
             self.assertEqual(client.print_metadata("PETG/job.gcode"), {"estimated_time": 60})
             client.print_metadata("PETG/job.gcode")
@@ -403,7 +418,7 @@ class MonitorTests(unittest.TestCase):
             self.assertEqual(report["filam_bak"], [])
 
     def test_chamber_heater_objects(self):
-        client = plugin.Moonraker("localhost", 7125, False, "")
+        client = plugin.Moonraker("localhost", 7125, False)
         calls = []
         data = {"print_stats": {}, "heater_generic chamber_heater": {"temperature": 42.5, "target": 50},
                 "gcode_macro _T_HEATER": {}}
@@ -666,7 +681,7 @@ class FilamentControlTests(unittest.TestCase):
 class PresetTests(unittest.TestCase):
     def setUp(self):
         self.values = {"printer_model": "Flashforge Creator 5", "print_host": "192.0.2.10",
-                       "printer_agent": "", "printhost_apikey": ""}
+                       "printer_agent": ""}
         self.preset = types.SimpleNamespace(name="My custom C5", is_user=lambda: True,
                                             config_value=self.values.get)
         self.edits = []
@@ -680,6 +695,12 @@ class PresetTests(unittest.TestCase):
         self.host_patch = patch.object(plugin.orca, "host", self.host, create=True)
         self.host_patch.start()
         self.addCleanup(self.host_patch.stop)
+
+    def test_auto_assignment_reads_only_required_profile_fields(self):
+        with patch.object(self.preset, "config_value", wraps=self.values.get) as read:
+            self.assertIsNotNone(plugin.auto_preset_snapshot())
+        self.assertEqual([call.args[0] for call in read.call_args_list],
+                         ["printer_model", "print_host", "printer_agent", "printhost_port"])
 
     def test_inherited_models(self):
         for model, model_id in plugin.MODEL_IDS.items():
@@ -716,7 +737,7 @@ class PresetTests(unittest.TestCase):
                             self.assertTrue(agent.start_discovery(True, False))
                             self.assertEqual(events[-1]["dev_type"], model_id)
                             params = types.SimpleNamespace(host="192.0.2.10", port=7125,
-                                use_ssl=False, password="", dev_id="saved")
+                                use_ssl=False, dev_id="saved")
                             with patch.object(plugin.threading, "Thread"):
                                 self.assertEqual(agent.connect_printer(params), plugin.OK)
                             self.assertEqual(agent.model, model_id)
@@ -751,7 +772,7 @@ class PresetTests(unittest.TestCase):
                 for key in ("ssdp", "connect", "printer", "local"):
                     agent.callbacks[key] = lambda *args, key=key: events.append((key, args))
                 params = types.SimpleNamespace(host="192.0.2.10", port=7125,
-                    use_ssl=False, password="", dev_id="saved-device")
+                    use_ssl=False, dev_id="saved-device")
                 with patch.object(plugin.threading, "Thread"):
                     self.assertEqual(agent.connect_printer(params), plugin.OK)
                 self.assertTrue(agent._publish(agent.generation, status()))
@@ -811,7 +832,7 @@ class PresetTests(unittest.TestCase):
         agent = plugin.ZModAgent()
         self.addCleanup(agent.on_unload)
         params = types.SimpleNamespace(host="192.0.2.10", port="8123",
-            use_ssl=False, password="", dev_id="192.0.2.10:8123")
+            use_ssl=False, dev_id="192.0.2.10:8123")
         with patch.object(plugin.threading, "Thread"):
             self.assertEqual(agent.connect_printer(params), plugin.OK)
         self.assertEqual(agent.client.port, 8123)
@@ -820,7 +841,7 @@ class PresetTests(unittest.TestCase):
         agent = plugin.ZModAgent()
         self.addCleanup(agent.on_unload)
         params = types.SimpleNamespace(host="192.0.2.11", port=7125,
-            use_ssl=False, password="", dev_id="other-device")
+            use_ssl=False, dev_id="other-device")
         self.assertEqual(agent.connect_printer(params), plugin.FAILED)
         self.assertIsNone(agent.client)
 
