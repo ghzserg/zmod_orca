@@ -1203,12 +1203,12 @@ class ZModAgent(pa.PrinterAgentBase):
             # Z-Mod распаковывает выбранную плату с сохранением вложенного каталога.
             pending = {remote}
             if archive:
-                directory, filename = posixpath.split(remote)
+                remote_directory, filename = posixpath.split(remote)
                 stem = filename[:-4]
                 if stem.lower().endswith(".gcode"):
                     stem = stem[:-6]
                 extracted = stem + ("" if plate == 1 else f"_{plate}") + ".gcode"
-                pending.add(posixpath.join("3mf_print", directory, extracted))
+                pending.add(posixpath.join("3mf_print", remote_directory, extracted))
             with self.lock:
                 if cancelled.is_set() or self.unloading or generation != self.generation or not self.connected:
                     raise RuntimeError("Print cancelled or printer disconnected")
