@@ -532,7 +532,7 @@ class ZModAgent(pa.PrinterAgentBase):
         self.lock = threading.RLock()
         self.pool = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix=AGENT_ID)
         self.operation_lock = threading.Lock()
-        self.filament_pool = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="zmod-filament")
+        self.control_pool = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="zmod-control")
         self.preset_pool = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="zmod-preset")
         self.preset_generation = 0
         self.unloading = False
@@ -692,7 +692,7 @@ class ZModAgent(pa.PrinterAgentBase):
         self.preset_generation += 1
         self.preset_pool.shutdown(wait=False, cancel_futures=True)
         self.disconnect_printer()
-        self.filament_pool.shutdown(wait=False, cancel_futures=True)
+        self.control_pool.shutdown(wait=False, cancel_futures=True)
         self.pool.shutdown(wait=False, cancel_futures=True)
 
     def _publish(self, generation, status, metadata=None):
@@ -829,6 +829,9 @@ class ZModAgent(pa.PrinterAgentBase):
                 return FAILED
 
         def work():
+            with self.lock:
+                if self.unloading or generation != self.generation or not self.connected:
+                    return FAILED
             status = client.status()
             state = status["print_stats"].get("state")
             idle = state in ("standby", "complete", "cancelled")
@@ -894,43 +897,33 @@ class ZModAgent(pa.PrinterAgentBase):
             with self.lock:
                 if generation != self.generation or not self.connected:
                     return FAILED
-            if filament is not None:
-                # Нагрев и смена инструмента могут длиться дольше обычного HTTP-запроса.
-                result = client.request("POST", path, data, timeout=180)
-            else:
-                result = client.request("POST", path, data)
+            # Даже простая команда может ждать выполнения предыдущих макросов Klipper.
+            result = client.request("POST", path, data, timeout=180)
             return OK if result == "ok" else FAILED
 
         if not self.operation_lock.acquire(blocking=False):
             return FAILED
-        if filament is not None:
-            # Не ждём макрос в потоке Orca; блокировка остаётся до окончания запроса.
-            # Отдельный исполнитель не задерживает синхронизацию филамента и проверку связи.
-            def finished(future):
-                try:
-                    if future.result() != OK:
-                        print("[zmod] filament rejected:", filament)
-                except Exception as exc:
-                    print("[zmod] filament:", exc)
-                finally:
-                    self.operation_lock.release()
+        # Не ждём HTTP в потоке Orca. Не накапливаем конфликтующие команды.
+        # Отдельный исполнитель не задерживает чтение состояния и проверку связи.
+        command = filament if filament is not None else endpoint or script
 
+        def finished(future):
             try:
-                future = self.filament_pool.submit(work)
+                if future.result() != OK:
+                    print("[zmod] control rejected:", command)
             except Exception as exc:
+                print("[zmod] control:", command, exc)
+            finally:
                 self.operation_lock.release()
-                print("[zmod] filament submit:", exc)
-                return FAILED
-            future.add_done_callback(finished)
-            return OK
 
         try:
-            return self.pool.submit(work).result()
+            future = self.control_pool.submit(work)
         except Exception as exc:
-            print("[zmod] control:", exc)
-            return FAILED
-        finally:
             self.operation_lock.release()
+            print("[zmod] control submit:", command, exc)
+            return FAILED
+        future.add_done_callback(finished)
+        return OK
 
     def command_ams_refresh_rfid(self, dev_id, ams_id, slot_id, sequence_id, lan_mode):
         # Кнопка A1–A4 с круговой стрелкой: обновление данных Z-Mod, без RFID и движения.
