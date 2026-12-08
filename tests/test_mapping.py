@@ -12,6 +12,7 @@ from unittest.mock import MagicMock, patch
 sys.modules["orca"] = types.SimpleNamespace(
     printer_agent=types.SimpleNamespace(PrinterAgentBase=object,
         CameraStreamMode=types.SimpleNamespace(None_=0, HTTP=1, HTTPS=2)),
+    script=types.SimpleNamespace(ScriptPluginCapabilityBase=object),
     base=object, plugin=lambda cls: cls)
 import zmod_orca_any as plugin
 
@@ -21,6 +22,34 @@ def status(count=4):
         {"ID": str(i), "Material": "PLA", "HEX": "112233", "hasFilament": True}
         for i in range(1, count + 1)
     ]}}
+
+
+
+class GcodeSetupTests(unittest.TestCase):
+    def test_documented_gcode_and_idempotence(self):
+        current = dict.fromkeys(plugin.GCODE_LABELS, "")
+        current["file_start_gcode"] = plugin.serialize_gcode("; custom\n; ZMOD_BOUNDS old\n; ZMOD_BOUNDS duplicate")
+        updates = plugin.zmod_gcode_updates(current, True)
+        self.assertEqual(plugin.deserialize_gcode(updates["machine_start_gcode"]), plugin.ZMOD_GCODE["machine_start_gcode"])
+        self.assertEqual(updates["machine_end_gcode"], "END_PRINT")
+        self.assertEqual(updates["before_layer_change_gcode"], "SET_PRINT_STATS_INFO CURRENT_LAYER={layer_num + 1}")
+        self.assertEqual(updates["time_lapse_gcode"], "TIMELAPSE_TAKE_FRAME")
+        header = plugin.deserialize_gcode(updates["file_start_gcode"])
+        self.assertIn("; custom", header)
+        self.assertEqual(header.count("; ZMOD_BOUNDS"), 1)
+        self.assertTrue(all(line in header for line in plugin.ZMOD_HEADER))
+        current.update(updates)
+        self.assertEqual(plugin.zmod_gcode_updates(current, True), {})
+
+    def test_timelapse_is_optional_and_escaping(self):
+        current = dict.fromkeys(plugin.GCODE_LABELS, "")
+        current["time_lapse_gcode"] = "existing"
+        raw = '; custom "quote" \\ literal\n; keep\r\n'
+        self.assertEqual(plugin.deserialize_gcode(plugin.serialize_gcode(raw)), raw)
+        current["file_start_gcode"] = plugin.serialize_gcode(raw)
+        updates = plugin.zmod_gcode_updates(current, False)
+        self.assertNotIn("time_lapse_gcode", updates)
+        self.assertTrue(plugin.deserialize_gcode(updates["file_start_gcode"]).startswith(raw))
 
 
 class MappingTests(unittest.TestCase):

@@ -83,7 +83,9 @@ The camera uses Z-Mod's MJPEG endpoint `/webcam/?action=stream`. For the usual u
 
 Filament operations are asynchronous and allowed only while idle. Conflicting commands are blocked while a filament operation is in progress. Slot refresh reads Moonraker state without moving a tool. On AD5X, selecting a slot does not itself load filament. Auto Refill groups use the printer's native color/type, which can differ from an AFC spool's displayed color.
 
-Print startup uses the Z-Mod Moonraker API with `plateindex` and `tools` when needed. After a start timeout, success is reported only if Moonraker confirms that the exact uploaded file is printing. If the result cannot be confirmed, check the printer before trying again, especially if a 3MF is renamed after extraction.
+Print startup is asynchronous via Moonraker with `plateindex` and `tools`. If unconfirmed, check the printer before retrying.
+
+Run **Configure Z-Mod G-code** in Plugins to apply the [documented G-code](https://wiki.zmod.link/Setup/) to the selected user printer profile: start, end, before layer change and file header. Optional timelapse requires the printer macro. Review and confirm, save the profile, then slice again.
 
 ## Related OrcaSlicer changes
 
