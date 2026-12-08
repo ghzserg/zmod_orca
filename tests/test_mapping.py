@@ -34,6 +34,7 @@ class GcodeSetupTests(unittest.TestCase):
         self.assertEqual(updates["machine_end_gcode"], "END_PRINT")
         self.assertEqual(updates["before_layer_change_gcode"], "SET_PRINT_STATS_INFO CURRENT_LAYER={layer_num + 1}")
         self.assertEqual(updates["time_lapse_gcode"], "TIMELAPSE_TAKE_FRAME")
+        self.assertEqual(updates["use_3mf"], "1")
         header = plugin.deserialize_gcode(updates["file_start_gcode"])
         self.assertIn("; custom", header)
         self.assertEqual(header.count("; ZMOD_BOUNDS"), 1)
@@ -49,6 +50,9 @@ class GcodeSetupTests(unittest.TestCase):
         current["file_start_gcode"] = plugin.serialize_gcode(raw)
         updates = plugin.zmod_gcode_updates(current, False)
         self.assertNotIn("time_lapse_gcode", updates)
+        self.assertEqual(updates["use_3mf"], "1")
+        current["use_3mf"] = "1"
+        self.assertNotIn("use_3mf", plugin.zmod_gcode_updates(current, False))
         self.assertTrue(plugin.deserialize_gcode(updates["file_start_gcode"]).startswith(raw))
 
 

@@ -1295,6 +1295,7 @@ GCODE_LABELS = {
     "before_layer_change_gcode": "Before layer change G-code",
     "file_start_gcode": "File header G-code",
     "time_lapse_gcode": "Timelapse G-code",
+    "use_3mf": "Use 3MF instead of G-code",
 }
 
 
@@ -1308,7 +1309,7 @@ def deserialize_gcode(code):
 
 
 def zmod_gcode_updates(current, timelapse):
-    desired = dict(ZMOD_GCODE)
+    desired = dict(ZMOD_GCODE, use_3mf="1")
     header = deserialize_gcode(current["file_start_gcode"])
     # Сохраняем остальные строки заголовка; исправляем старые строки метаданных без дубликатов.
     lines = header.splitlines(keepends=True)
@@ -1369,7 +1370,7 @@ class ConfigureZModGcode(orca.script.ScriptPluginCapabilityBase):
             updates = zmod_gcode_updates(current, timelapse)
             if not updates:
                 return orca.ExecutionResult.success("Z-Mod G-code is already configured.")
-            preview = "\n\n".join(GCODE_LABELS[key] + ":\n" + deserialize_gcode(value)
+            preview = "\n\n".join(GCODE_LABELS[key] + ":\n" + ("Enabled" if key == "use_3mf" else deserialize_gcode(value))
                                   for key, value in updates.items())
             note = ("\n\nTimelapse G-code is unchanged (not selected or macro unavailable)."
                     if not timelapse else "")
