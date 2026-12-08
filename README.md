@@ -1,8 +1,8 @@
 # Z-Mod Printer Agent
 
-![Z-Mod](plugin.png)
+![Z-Mod](https://raw.githubusercontent.com/ghzserg/zmod_orca/main/plugin.png)
 
-[Русский README](README_ru.md) · [Z-Mod documentation](https://wiki.zmod.link/) · [Report an issue](https://github.com/ghzserg/zmod_orca/issues)
+[Русский README](https://github.com/ghzserg/zmod_orca/blob/main/README_ru.md) · [Z-Mod documentation](https://wiki.zmod.link/) · [Report an issue](https://github.com/ghzserg/zmod_orca/issues)
 
 **Experimental release.** A native Python printer agent for OrcaSlicer and Flashforge printers running [Z-Mod](https://github.com/ghzserg/zmod).
 
@@ -29,23 +29,47 @@ This release is experimental. Basic integration has been tested on Creator 5 Pro
 
 ## Installation
 
-### Orca Plugin Hub
+### 1. Install and activate the plugin
 
-1. Open File → Plugins → Browse plugins in OrcaSlicer.
-2. Find **Z-Mod Printer Agent** in Orca Cloud once the listing is published and subscribe.
-3. Sign into OrcaSlicer with the same account, open File → Plugins, refresh if needed, and activate the plugin.
+**Orca Plugin Hub:** Subscribe to **Z-Mod Printer Agent** in the catalog, sign in to OrcaSlicer with the same Orca Cloud account, open **Plugins** from the main menu, click **Refresh** if needed, and activate the plugin.
 
-### Manual installation
+**Manual installation:** Download the built `zmod_orca_any.py` from [the latest release](https://github.com/ghzserg/zmod_orca/releases/latest). In **Plugins**, choose **Install plugin**, select the file, and activate the plugin. Restart OrcaSlicer if required. The source file in the repository uses the development version (`0.0.0`); install the release asset instead.
 
-Download the built `zmod_orca_any.py` from [the latest release](https://github.com/ghzserg/zmod_orca/releases/latest). The source file in the repository has a development version (`0.0.0`); use the release asset for regular installations. Open Plugins → Install local plugin, select the file, activate it, and restart OrcaSlicer.
+![Activated Z-Mod Printer Agent in the Plugins window](https://raw.githubusercontent.com/ghzserg/zmod_orca/main/docs/screenshots/03_plugins_window.jpg)
 
-### Printer setup
+*Illustration from an earlier local installation; the displayed version and source may differ.*
 
-1. Enable Preferences → Developer → Experimental Features → Use printer agents instead of print hosts.
-2. In your user printer preset (Expert mode), configure Print host with the printer's Moonraker address and port (usually 7125).
-3. The plugin attempts to select **Z-Mod (Moonraker)** automatically for supported presets after checking Z-Mod macros. Save the user preset. If automatic selection is unavailable, select the agent manually.
-4. Allow the requested access to sliced project files, background threads and the printer's network connection.
-5. Slice a model and use Print plate or Send to printer. Check the actual printer address and filament mapping.
+### 2. Configure the printer connection
+
+Select the correct Flashforge printer profile and configure the Moonraker connection using its local IP address and port (usually `7125`). Save your user preset. If the connection settings are unavailable, temporarily disable the experimental printer-agent setting described below, configure the connection and save the preset.
+
+### 3. Enable printer agents — required
+
+Open **Preferences** from the main menu.
+
+![Preferences in the OrcaSlicer main menu](https://raw.githubusercontent.com/ghzserg/zmod_orca/main/docs/screenshots/01_preferences_menu.jpg)
+
+Open **Developer → Experimental Features** and enable **Use printer agents instead of print hosts**.
+
+![Enable Use printer agents instead of print hosts](https://raw.githubusercontent.com/ghzserg/zmod_orca/main/docs/screenshots/02_enable_printer_agents.jpg)
+
+### 4. Select the Z-Mod printer agent
+
+The plugin attempts to select **Z-Mod (Moonraker)** automatically for supported user presets after verifying the printer's Z-Mod macros. If automatic selection is unavailable, choose **Z-Mod (Moonraker)** as the Printer Agent in the printer preset settings (Expert mode). Save the preset and allow the requested permissions for sliced project files, background threads and the printer's network connection.
+
+### 5. Start printing
+
+Slice a model and click **Print plate** or **Send to printer**. Verify the selected printer address, filament colors, materials, mapping and available calibration options before sending.
+
+![Native print job dialog with Z-Mod filament mapping](https://raw.githubusercontent.com/ghzserg/zmod_orca/main/docs/screenshots/04_send_print_job.jpg)
+
+### 6. Monitor and control the printer
+
+Open the **Device** tab to see the camera, temperatures, filament slots, print progress and supported printer controls.
+
+![Creator 5 Pro in the OrcaSlicer Device tab](https://raw.githubusercontent.com/ghzserg/zmod_orca/main/docs/screenshots/05_device_tab.jpg)
+
+*Screenshots show the earlier Orca interface; some controls and measured chamber temperature depend on the OrcaSlicer build.*
 
 Automatic assignment does not modify system presets, unrelated printer models, presets with another explicitly selected agent, or printers that cannot be verified as running Z-Mod. If the printer was offline, reselect the preset after connecting. The global experimental setting must be enabled manually.
 
@@ -95,6 +119,6 @@ The generated plugin is in `dist/zmod_orca_any.py`. The source is not modified. 
 
 ## License
 
-[Apache License 2.0](LICENSE).
+[Apache License 2.0](https://github.com/ghzserg/zmod_orca/blob/main/LICENSE).
 
 API references: [OrcaSlicer](https://github.com/OrcaSlicer/OrcaSlicer), [Snapmaker U1 Agent](https://github.com/dr-apple/orca-snapmaker-u1-agent), [Z-Mod Moonraker](https://github.com/ghzserg/zmod_moonraker/blob/main/components/klippy_apis.py) and [Fluidd](https://github.com/ghzserg/fluidd).
