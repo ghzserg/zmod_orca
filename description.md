@@ -95,6 +95,7 @@ The following improvements require an OrcaSlicer build containing the correspond
 | [#18225](https://github.com/OrcaSlicer/OrcaSlicer/pull/18225) | Relative upload directories such as `Models/PETG/Cube` |
 | [#18247](https://github.com/OrcaSlicer/OrcaSlicer/pull/18247) | Built-in Moonraker Printer Agent: start prints via `/printer/print/start` instead of `SDCARD_PRINT_FILE`, with a 120-second startup timeout (not required by Z-Mod Printer Agent) |
 | [#18248](https://github.com/OrcaSlicer/OrcaSlicer/pull/18248) | Measured chamber temperature and hiding Ext on Creator 5 / Pro and AD5X with IFS |
+| [#18259](https://github.com/OrcaSlicer/OrcaSlicer/pull/18259) | Fix AMS material selection for third-party printer agents, including 0.25 mm nozzles |
 
 Without the relevant changes, OrcaSlicer retains its older behavior. Chamber temperature target control is independent of the current-temperature display fix.
 

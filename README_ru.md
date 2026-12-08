@@ -103,6 +103,7 @@
 | [#18225](https://github.com/OrcaSlicer/OrcaSlicer/pull/18225) | Относительные пути при загрузке, например `Models/PETG/Cube` |
 | [#18247](https://github.com/OrcaSlicer/OrcaSlicer/pull/18247) | Встроенный агент Moonraker: запуск печати через `/printer/print/start` вместо `SDCARD_PRINT_FILE`, таймаут запуска 120 секунд (для Z-Mod Printer Agent не требуется) |
 | [#18248](https://github.com/OrcaSlicer/OrcaSlicer/pull/18248) | Отображение текущей температуры камеры на Creator 5 / Pro и скрытие внешней катушки (Ext) на Creator 5 / Pro и AD5X с IFS |
+| [#18259](https://github.com/OrcaSlicer/OrcaSlicer/pull/18259) | Исправление списка материалов в настройках катушек AMS для сторонних агентов, включая сопла 0.25 мм |
 
 Без соответствующих изменений сохраняется прежнее поведение OrcaSlicer. Управление заданной температурой камеры не зависит от исправления отображения текущей температуры.
 
