@@ -1288,6 +1288,7 @@ ZMOD_GCODE = {
     ),
     "machine_end_gcode": "END_PRINT",
     "before_layer_change_gcode": "SET_PRINT_STATS_INFO CURRENT_LAYER={layer_num + 1}",
+    "time_lapse_gcode": "TIMELAPSE_TAKE_FRAME",
 }
 GCODE_LABELS = {
     "machine_start_gcode": "Start G-code",
@@ -1308,7 +1309,7 @@ def deserialize_gcode(code):
     return re.sub(r'\\([nr"\\])', lambda m: {"n": "\n", "r": "\r", '"': '"', "\\": "\\"}[m[1]], code)
 
 
-def zmod_gcode_updates(current, timelapse):
+def zmod_gcode_updates(current):
     desired = dict(ZMOD_GCODE, use_3mf="1")
     header = deserialize_gcode(current["file_start_gcode"])
     # Сохраняем остальные строки заголовка; исправляем старые строки метаданных без дубликатов.
@@ -1325,8 +1326,6 @@ def zmod_gcode_updates(current, timelapse):
                 lines[-1] += "\n"
             lines.append(line + "\n")
     desired["file_start_gcode"] = "".join(lines)
-    if timelapse:
-        desired["time_lapse_gcode"] = "TIMELAPSE_TAKE_FRAME"
     return {key: serialize_gcode(value) for key, value in desired.items()
             if deserialize_gcode(current[key]).rstrip("\r\n") != value.rstrip("\r\n")}
 
@@ -1358,24 +1357,13 @@ class ConfigureZModGcode(orca.script.ScriptPluginCapabilityBase):
             if not has_zmod_macros(names):
                 raise ValueError("Z-Mod print macros not found.")
             ui = orca.host.ui
-            timelapse = False
-            if "gcode_macro TIMELAPSE_TAKE_FRAME" in names:
-                note = ""
-                if printer_model_id(model) in {MODEL_IDS[n] for n in
-                        ("Flashforge Adventurer 5M", "Flashforge Adventurer 5M Pro")}:
-                    note = "\nNot recommended on AD5M / AD5M Pro due to limited RAM."
-                timelapse = ui.message(
-                    "Configure TIMELAPSE_TAKE_FRAME in Timelapse G-code?" + note,
-                    self.get_name(), "yes_no", "question") == "yes"
-            updates = zmod_gcode_updates(current, timelapse)
+            updates = zmod_gcode_updates(current)
             if not updates:
                 return orca.ExecutionResult.success("Z-Mod G-code is already configured.")
             preview = "\n\n".join(GCODE_LABELS[key] + ":\n" + ("Enabled" if key == "use_3mf" else deserialize_gcode(value))
                                   for key, value in updates.items())
-            note = ("\n\nTimelapse G-code is unchanged (not selected or macro unavailable)."
-                    if not timelapse else "")
             if ui.message(f'Update printer profile "{name}"?\nChanged fields will be replaced as shown.'
-                          f'\n\n{preview}{note}\n\nSave the profile after applying the changes.',
+                          f'\n\n{preview}\n\nSave the profile after applying the changes.',
                           self.get_name(), "yes_no", "warning") != "yes":
                 return orca.ExecutionResult.success("No changes applied.")
             if gcode_profile_snapshot() != snapshot:

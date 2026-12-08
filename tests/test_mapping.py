@@ -29,7 +29,7 @@ class GcodeSetupTests(unittest.TestCase):
     def test_documented_gcode_and_idempotence(self):
         current = dict.fromkeys(plugin.GCODE_LABELS, "")
         current["file_start_gcode"] = plugin.serialize_gcode("; custom\n; ZMOD_BOUNDS old\n; ZMOD_BOUNDS duplicate")
-        updates = plugin.zmod_gcode_updates(current, True)
+        updates = plugin.zmod_gcode_updates(current)
         self.assertEqual(plugin.deserialize_gcode(updates["machine_start_gcode"]), plugin.ZMOD_GCODE["machine_start_gcode"])
         self.assertIn(" MESH=[bed_temperature_initial_layer_single]", plugin.deserialize_gcode(updates["machine_start_gcode"]).splitlines()[0])
         self.assertEqual(updates["machine_end_gcode"], "END_PRINT")
@@ -41,19 +41,19 @@ class GcodeSetupTests(unittest.TestCase):
         self.assertEqual(header.count("; ZMOD_BOUNDS"), 1)
         self.assertTrue(all(line in header for line in plugin.ZMOD_HEADER))
         current.update(updates)
-        self.assertEqual(plugin.zmod_gcode_updates(current, True), {})
+        self.assertEqual(plugin.zmod_gcode_updates(current), {})
 
-    def test_timelapse_is_optional_and_escaping(self):
+    def test_timelapse_replacement_and_escaping(self):
         current = dict.fromkeys(plugin.GCODE_LABELS, "")
         current["time_lapse_gcode"] = "existing"
         raw = '; custom "quote" \\ literal\n; keep\r\n'
         self.assertEqual(plugin.deserialize_gcode(plugin.serialize_gcode(raw)), raw)
         current["file_start_gcode"] = plugin.serialize_gcode(raw)
-        updates = plugin.zmod_gcode_updates(current, False)
-        self.assertNotIn("time_lapse_gcode", updates)
+        updates = plugin.zmod_gcode_updates(current)
+        self.assertEqual(updates["time_lapse_gcode"], "TIMELAPSE_TAKE_FRAME")
         self.assertEqual(updates["use_3mf"], "1")
         current["use_3mf"] = "1"
-        self.assertNotIn("use_3mf", plugin.zmod_gcode_updates(current, False))
+        self.assertNotIn("use_3mf", plugin.zmod_gcode_updates(current))
         self.assertTrue(plugin.deserialize_gcode(updates["file_start_gcode"]).startswith(raw))
 
 
