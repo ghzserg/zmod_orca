@@ -23,6 +23,10 @@ jobs:
           cp dist/zmod_orca_any.py zmod_orca_any.py
           python -m py_compile zmod_orca_any.py
           python -m unittest discover -s tests -v
+      - name: Check catalog description
+        run: |
+          cmp README.md description.md
+          python -c 'from pathlib import Path; text = Path("description.md").read_text(encoding="utf-8"); assert 100 <= len(text) <= 10000, "Invalid Orca Cloud description length"'
       - name: Create GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -30,3 +34,53 @@ jobs:
           gh release create "$GITHUB_REF_NAME" \
             dist/zmod_orca_any.py plugin.png description.md CHANGELOG.md \
             --verify-tag --title "Z-Mod Printer Agent ${GITHUB_REF_NAME#v}" --generate-notes
+  publish-orcacloud:
+    needs: release
+    if: ${{ vars.ORCA_PUBLISH_URL != '' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      PUBLISH_URL: ${{ vars.ORCA_PUBLISH_URL }}
+    steps:
+      - name: Download tested release files
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+            --pattern zmod_orca_any.py --pattern description.md --dir dist
+          gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+            --json body --jq '.body // ""' > dist/release-notes.md
+      - name: Publish to Orca Cloud
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Не передаём OIDC-токен на произвольный URL.
+          if [[ ! "$PUBLISH_URL" =~ ^https://api\.orcaslicer\.com/api/v1/plugin-publish/plugins/[a-zA-Z0-9-]+/releases$ ]]; then
+            echo "Invalid ORCA_PUBLISH_URL" >&2
+            exit 1
+          fi
+          version="${GITHUB_REF_NAME#v}"
+          metadata="$(jq -cn --arg version "$version" \
+            --rawfile description dist/description.md \
+            --rawfile changelog dist/release-notes.md \
+            '{version: $version, description: $description, description_path: "description.md"}
+             + (if $changelog == "" then {} else {changelog: $changelog[0:4000]} end)')"
+          oidc_token="$(curl --fail --silent --show-error --max-time 30 \
+            -H "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=orcacloud" | jq -er '.value | select(type == "string" and length > 0)')"
+          echo "::add-mask::$oidc_token"
+          response="$(mktemp)"
+          trap 'rm -f "$response"' EXIT
+          status="$(curl --silent --show-error --max-time 600 \
+            -o "$response" -w '%{http_code}' \
+            -H "Authorization: Bearer $oidc_token" \
+            --form-string "metadata=$metadata" \
+            -F "files=@dist/zmod_orca_any.py" "$PUBLISH_URL")"
+          if [[ "$status" != "201" ]]; then
+            echo "Orca Cloud publication failed: HTTP $status" >&2
+            # Полный результат проверки безопасности не публикуем в открытых логах.
+            exit 1
+          fi
+          jq -c --arg status "$status" '{status: $status, version, level: .security.level}' "$response"

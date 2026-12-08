@@ -105,15 +105,9 @@ Please include your printer model, OrcaSlicer version, Z-Mod version, plugin ver
 
 ## Release build
 
-Pushing a tag in the form `vX.Y.Z` starts the GitHub Actions release workflow. The tag is the only release version source: the build stamps both the Python plugin metadata and the runtime version, runs the tests against the generated file, and creates a GitHub Release with the plugin, listing image, description and changelog.
+Tags `vX.Y.Z` trigger a tested GitHub Release with the version taken from the tag. Local build: `python scripts/build_release.py v0.1.2` (output: `dist/zmod_orca_any.py`).
 
-To build locally for a particular tag:
-
-```sh
-python scripts/build_release.py v0.1.2
-```
-
-The generated plugin is in `dist/zmod_orca_any.py`. The source is not modified. Publishing to Orca Cloud additionally requires a one-time manual listing and repository connection.
+After connecting the repository in Orca Cloud, set the GitHub Actions variable `ORCA_PUBLISH_URL` to the listing's Release workflow URL. New tagged releases then publish the tested plugin, description and release notes automatically.
 
 ## License
 
