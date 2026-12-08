@@ -359,24 +359,57 @@ class MonitorTests(unittest.TestCase):
         data = {"print_stats": {"state": "printing"}, "toolhead": {"homed_axes": "xyz", "extruder": "extruder"}}
         calls = []
         agent.client = types.SimpleNamespace(status=lambda: data,
-            request=lambda method, path, body: calls.append((path, body)) or "ok")
+            request=lambda method, path, body, **kwargs: calls.append((path, body)) or "ok")
         agent.connected, agent.dev_id = True, "printer"
-        self.assertEqual(agent.command_go_home("printer", False, False, 0, True), plugin.FAILED)
-        self.assertEqual(agent.command_axis_control("printer", "X", 1, 10, 600, True, False, 0, True), plugin.FAILED)
+
+        def run(command):
+            self.assertEqual(command(), plugin.OK)
+            agent.control_pool.submit(lambda: None).result(timeout=5)
+
+        run(lambda: agent.command_go_home("printer", False, False, 0, True))
+        run(lambda: agent.command_axis_control("printer", "X", 1, 10, 600, True, False, 0, True))
         self.assertEqual(agent._control("other", endpoint="pause"), plugin.FAILED)
         with agent.operation_lock:
             self.assertEqual(agent._control("printer", endpoint="pause"), plugin.FAILED)
-        self.assertEqual(agent._control("printer", endpoint="resume"), plugin.FAILED)
+        run(lambda: agent._control("printer", endpoint="resume"))
         self.assertEqual(calls, [])
-        self.assertEqual(agent.send_message("printer", '{"print":{"command":"pause"}}', 0, 0), plugin.OK)
+        run(lambda: agent.send_message("printer", '{"print":{"command":"pause"}}', 0, 0))
         self.assertEqual(calls[-1][0], "/printer/print/pause")
         data["print_stats"]["state"] = "paused"
-        self.assertEqual(agent.command_go_home("printer", False, False, 0, True), plugin.FAILED)
-        self.assertEqual(agent.command_axis_control("printer", "X", 1, 10, 600, True, False, 0, True), plugin.OK)
+        run(lambda: agent.command_go_home("printer", False, False, 0, True))
+        self.assertEqual(len(calls), 1)
+        run(lambda: agent.command_axis_control("printer", "X", 1, 10, 600, True, False, 0, True))
         self.assertEqual(calls[-1][1]["script"], "_CLIENT_LINEAR_MOVE X=10.000 F=600")
-        self.assertEqual(agent.command_axis_control("printer", "E", 1, 10, 600, True, False, 0, True), plugin.FAILED)
-        self.assertEqual(agent._control("printer", endpoint="resume"), plugin.OK)
+        run(lambda: agent.command_axis_control("printer", "E", 1, 10, 600, True, False, 0, True))
+        self.assertEqual(len(calls), 2)
+        run(lambda: agent._control("printer", endpoint="resume"))
         self.assertEqual(calls[-1][0], "/printer/print/resume")
+
+    def test_homing_does_not_block_and_rejects_conflicting_commands(self):
+        agent = plugin.ZModAgent()
+        self.addCleanup(agent.on_unload)
+        entered, release = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+        calls = []
+        def request(method, path, body, **kwargs):
+            calls.append(body["script"])
+            entered.set()
+            release.wait(timeout=5)
+            return "ok"
+
+        agent.client = types.SimpleNamespace(status=lambda: {"print_stats": {"state": "standby"}},
+                                             request=request)
+        agent.connected, agent.dev_id = True, "printer"
+        self.assertEqual(agent.command_go_home("printer", False, False, 0, True), plugin.OK)
+        self.assertTrue(entered.wait(timeout=2))
+        self.assertTrue(agent.operation_lock.locked())
+        self.assertEqual(agent.command_go_home("printer", False, False, 0, True), plugin.FAILED)
+        self.assertEqual(agent.command_set_bed("printer", 50, False, 0, True), plugin.FAILED)
+        self.assertEqual(agent.pool.submit(agent.client.status).result(timeout=2)["print_stats"]["state"], "standby")
+        release.set()
+        agent.control_pool.submit(lambda: None).result(timeout=5)
+        self.assertEqual(calls, ["G28"])
+        self.assertFalse(agent.operation_lock.locked())
 
     def test_auto_refill_capability_and_groups(self):
         data = status(16)
@@ -465,7 +498,7 @@ class MonitorTests(unittest.TestCase):
                 "gcode_macro _T_HEATER": {}}
         calls = []
         agent.client = types.SimpleNamespace(status=lambda: data,
-            request=lambda method, path, body: calls.append((path, body["script"])) or "ok")
+            request=lambda method, path, body, **kwargs: calls.append((path, body["script"])) or "ok")
         agent.connected, agent.dev_id = True, "printer"
 
         def send(temp, dev_id="printer"):
@@ -476,17 +509,21 @@ class MonitorTests(unittest.TestCase):
             data["print_stats"]["state"] = state
             for temp in (50, 0, 65):
                 self.assertEqual(send(temp), plugin.OK)
+                agent.control_pool.submit(lambda: None).result(timeout=5)
         for temp in (-1, 66, True, 50.5, "50", None):
             self.assertEqual(send(temp), plugin.FAILED)
         self.assertEqual(send(50, "other"), plugin.FAILED)
         agent.model = plugin.MODEL_IDS["Flashforge AD5X"]
-        self.assertEqual(send(50), plugin.FAILED)
+        self.assertEqual(send(50), plugin.OK)
+        agent.control_pool.submit(lambda: None).result(timeout=5)
         agent.model = plugin.MODEL_IDS["Flashforge Creator 5 Pro"]
         del data["gcode_macro _T_HEATER"]
-        self.assertEqual(send(50), plugin.FAILED)
+        self.assertEqual(send(50), plugin.OK)
+        agent.control_pool.submit(lambda: None).result(timeout=5)
         data["gcode_macro _T_HEATER"] = {}
         del data["heater_generic chamber_heater"]
-        self.assertEqual(send(50), plugin.FAILED)
+        self.assertEqual(send(50), plugin.OK)
+        agent.control_pool.submit(lambda: None).result(timeout=5)
         self.assertEqual(calls, [("/printer/gcode/script", f"_T_HEATER TEMP={temp}")
                                  for temp in (50, 0, 65) * 3])
 
@@ -496,7 +533,7 @@ class MonitorTests(unittest.TestCase):
         data = {"print_stats": {"state": "standby"}}
         calls = []
         agent.client = types.SimpleNamespace(status=lambda: data,
-            request=lambda method, path, body: calls.append((path, body["script"])) or "ok")
+            request=lambda method, path, body, **kwargs: calls.append((path, body["script"])) or "ok")
         agent.connected, agent.dev_id = True, "printer"
 
         def send(mode, node="chamber_light", dev_id="printer"):
@@ -506,7 +543,9 @@ class MonitorTests(unittest.TestCase):
         for state in ("standby", "printing", "paused"):
             data["print_stats"]["state"] = state
             self.assertEqual(send("on"), plugin.OK)
+            agent.control_pool.submit(lambda: None).result(timeout=5)
             self.assertEqual(send("off"), plugin.OK)
+            agent.control_pool.submit(lambda: None).result(timeout=5)
         self.assertEqual(send("flashing"), plugin.FAILED)
         self.assertEqual(send("on", "chamber_light2"), plugin.FAILED)
         self.assertEqual(send("off", dev_id="other"), plugin.FAILED)
@@ -544,7 +583,7 @@ class FilamentControlTests(unittest.TestCase):
             "command": "ams_change_filament", "ams_id": unit, "slot_id": slot, "target": target}}), 0, 0)
 
     def wait_filament(self):
-        self.agent.filament_pool.submit(lambda: None).result(timeout=5)
+        self.agent.control_pool.submit(lambda: None).result(timeout=5)
 
     def test_creator_select_load_unload(self):
         for model in ("Flashforge Creator 5", "Flashforge Creator 5 Pro"):
