@@ -184,6 +184,24 @@ def read_slots(status):
     return result
 
 
+def native_filament_color(color, palette):
+    # Creator хранит индекс палитры; выбираем ближайший цвет по ΔE76, как zmod_afc.
+    if color in palette:
+        return color
+
+    def lab(hex_color):
+        rgb = [int(hex_color[i:i + 2], 16) / 255 for i in (0, 2, 4)]
+        r, g, b = [((v + 0.055) / 1.055) ** 2.4 if v > 0.04045 else v / 12.92 for v in rgb]
+        xyz = [(r * 0.4124564 + g * 0.3575761 + b * 0.1804375) / 0.95047,
+               r * 0.2126729 + g * 0.7151522 + b * 0.0721750,
+               (r * 0.0193339 + g * 0.1191920 + b * 0.9503041) / 1.08883]
+        x, y, z = [v ** (1 / 3) if v > 0.008856 else 7.787 * v + 16 / 116 for v in xyz]
+        return 116 * y - 16, 500 * (x - y), 200 * (y - z)
+
+    target = lab(color)
+    return min(palette, key=lambda value: sum((a - b) ** 2 for a, b in zip(target, lab(value))))
+
+
 def ams_payload(slots):
     units, exists = [], 0
     count = max(slots, default=0)
@@ -790,6 +808,22 @@ class ZModAgent(pa.PrinterAgentBase):
         if action in ("pause", "resume", "stop"):
             endpoint = {"pause": "pause", "resume": "resume", "stop": "cancel"}[action]
             return self._control(dev_id, endpoint=endpoint)
+        if action == "ams_filament_setting":
+            unit, slot, tray = (command.get(key) for key in ("ams_id", "slot_id", "tray_id"))
+            material, color = command.get("tray_type"), command.get("tray_color")
+            if (not all(type(value) is int for value in (unit, slot, tray)) or
+                    not 0 <= unit < MAX_AMS_SLOTS // 4 or not 0 <= slot < 4 or tray != slot or
+                    not isinstance(material, str) or not material.strip() or
+                    not isinstance(color, str) or not re.fullmatch(r"[0-9A-Fa-f]{8}", color)):
+                return FAILED
+            # Один физический слот Z-Mod имеет один цвет.
+            cols = command.get("cols", [])
+            if not isinstance(cols, list) or any(
+                    not isinstance(c, str) or not re.fullmatch(r"[0-9A-Fa-f]{8}", c) or
+                    c[:6].upper() != color[:6].upper() for c in cols):
+                return FAILED
+            return self._control(dev_id, filament_settings=(unit * 4 + slot + 1,
+                                 material.strip().upper(), color[:6].upper()))
         if action == "ams_change_filament":
             unit, slot, target = (command.get(key) for key in ("ams_id", "slot_id", "target"))
             if not all(type(value) is int for value in (unit, slot, target)):
@@ -822,7 +856,8 @@ class ZModAgent(pa.PrinterAgentBase):
                 return self._control(dev_id, script="LED_ON" if mode == "on" else "LED_OFF", during_print=True)
         return FAILED
 
-    def _control(self, dev_id, script="", endpoint="", during_print=False, motion=False, axis="", filament=None):
+    def _control(self, dev_id, script="", endpoint="", during_print=False, motion=False, axis="", filament=None,
+                 filament_settings=None):
         with self.lock:
             client, generation, model = self.client, self.generation, self.model
             if self.unloading or not self.connected or client is None or dev_id != self.dev_id:
@@ -862,6 +897,29 @@ class ZModAgent(pa.PrinterAgentBase):
                             type(chamber.get("target")) not in (int, float)):
                         return FAILED
                 command_script = script
+                if filament_settings is not None:
+                    if not idle or model not in AUTO_PA_MODELS | AD5X_MODELS:
+                        return FAILED
+                    slot, material, color = filament_settings
+                    available = read_slots(status)
+                    native = status.get("zmod_color", {})
+                    if slot not in available or available[slot]["spool"]:
+                        # Катушка Spoolman — источник материала/цвета; не меняем её привязку.
+                        return FAILED
+                    types = native.get("valid_types", [])
+                    if material in ("PLA SILK", "PLA-SILK") and material not in types:
+                        material = "SILK"
+                    if (not re.fullmatch(r"[A-Z0-9][A-Z0-9_-]*", material) or material not in types or
+                            material in native.get("hidden_types", [])):
+                        return FAILED
+                    if model in AUTO_PA_MODELS:
+                        palette = native.get("palette", [])
+                        if not palette or any(not isinstance(c, str) or
+                                              not re.fullmatch(r"[0-9A-Fa-f]{6}", c) for c in palette):
+                            return FAILED
+                        color = native_filament_color(color, [c.upper() for c in palette])
+                    command_script = (f"CHANGE_ZCOLOR SLOT={slot} TYPE={material} HEX={color}\n"
+                                      "RESPOND TYPE=command MSG=action:prompt_end")
                 if filament is not None:
                     # Смена инструмента/заправка только в простое: макросы могут перемещать голову.
                     if not idle or model not in AUTO_PA_MODELS | AD5X_MODELS:
@@ -899,13 +957,29 @@ class ZModAgent(pa.PrinterAgentBase):
                     return FAILED
             # Даже простая команда может ждать выполнения предыдущих макросов Klipper.
             result = client.request("POST", path, data, timeout=180)
-            return OK if result == "ok" else FAILED
+            if result != "ok":
+                return FAILED
+            if filament_settings is not None:
+                # Ответ ok сам по себе не подтверждает сохранение родной прошивкой.
+                # Только читаем состояние, команду записи не повторяем.
+                for attempt in range(4):
+                    if attempt:
+                        time.sleep(2)
+                    with self.lock:
+                        if self.unloading or generation != self.generation or not self.connected:
+                            return FAILED
+                    fresh = client.status().get("zmod_color", {})
+                    if any(str(item.get("ID")) == str(slot) and item.get("Material") == material and
+                           str(item.get("HEX", "")).upper() == color for item in fresh.get("slots", [])):
+                        return OK
+                return FAILED
+            return OK
 
         if not self.operation_lock.acquire(blocking=False):
             return FAILED
         # Не ждём HTTP в потоке Orca. Не накапливаем конфликтующие команды.
         # Отдельный исполнитель не задерживает чтение состояния и проверку связи.
-        command = filament if filament is not None else endpoint or script
+        command = filament_settings if filament_settings is not None else filament if filament is not None else endpoint or script
 
         def finished(future):
             try:
