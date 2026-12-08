@@ -31,6 +31,7 @@ class GcodeSetupTests(unittest.TestCase):
         current["file_start_gcode"] = plugin.serialize_gcode("; custom\n; ZMOD_BOUNDS old\n; ZMOD_BOUNDS duplicate")
         updates = plugin.zmod_gcode_updates(current, True)
         self.assertEqual(plugin.deserialize_gcode(updates["machine_start_gcode"]), plugin.ZMOD_GCODE["machine_start_gcode"])
+        self.assertIn(" MESH=[bed_temperature_initial_layer_single]", plugin.deserialize_gcode(updates["machine_start_gcode"]).splitlines()[0])
         self.assertEqual(updates["machine_end_gcode"], "END_PRINT")
         self.assertEqual(updates["before_layer_change_gcode"], "SET_PRINT_STATS_INFO CURRENT_LAYER={layer_num + 1}")
         self.assertEqual(updates["time_lapse_gcode"], "TIMELAPSE_TAKE_FRAME")

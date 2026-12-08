@@ -85,7 +85,7 @@ Filament operations are asynchronous and allowed only while idle. Conflicting co
 
 Print startup is asynchronous via Moonraker with `plateindex` and `tools`. If unconfirmed, check the printer before retrying.
 
-Run **Configure Z-Mod G-code** in Plugins to apply the [documented G-code](https://wiki.zmod.link/Setup/) to the selected user printer profile: start, end, before layer change, file header and 3MF upload. Optional timelapse requires the printer macro. Review and confirm, save the profile, then slice again.
+Run **Configure Z-Mod G-code** in Plugins to apply the [documented G-code](https://wiki.zmod.link/Setup/) to the selected user printer profile: start (mesh by bed temperature), end, before layer change, file header and 3MF upload. Optional timelapse requires the printer macro. Review and confirm, save the profile, then slice again.
 
 ## Related OrcaSlicer changes
 
