@@ -1,0 +1,32 @@
+name: Release plugin
+on:
+  push:
+    tags: ['v*']
+permissions:
+  contents: read
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Build from tag
+        run: python scripts/build_release.py "$GITHUB_REF_NAME"
+      - name: Test release file
+        run: |
+          cp dist/zmod_orca_any.py zmod_orca_any.py
+          python -m py_compile zmod_orca_any.py
+          python -m unittest discover -s tests -v
+      - name: Create GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" \
+            dist/zmod_orca_any.py plugin.png description.md CHANGELOG.md \
+            --verify-tag --title "Z-Mod Printer Agent ${GITHUB_REF_NAME#v}" --generate-notes

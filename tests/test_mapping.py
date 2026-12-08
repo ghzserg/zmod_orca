@@ -1,0 +1,881 @@
+import io
+import json
+import os
+import sys
+import tempfile
+import threading
+import types
+import unittest
+import zipfile
+from unittest.mock import MagicMock, patch
+
+sys.modules["orca"] = types.SimpleNamespace(
+    printer_agent=types.SimpleNamespace(PrinterAgentBase=object,
+        CameraStreamMode=types.SimpleNamespace(None_=0, HTTP=1, HTTPS=2)),
+    base=object, plugin=lambda cls: cls)
+import zmod_orca_any as plugin
+
+
+def status(count=4):
+    return {"zmod_color": {"color_limit": count, "slots": [
+        {"ID": str(i), "Material": "PLA", "HEX": "112233", "hasFilament": True}
+        for i in range(1, count + 1)
+    ]}}
+
+
+class MappingTests(unittest.TestCase):
+    def test_mapping_preserves_holes_and_one_based_slots(self):
+        slots = plugin.read_slots(status(8))
+        self.assertEqual(plugin.tools_parameter("[7,-1,0]", {0, 2}, slots), "8,,1")
+
+    def test_unmapped_and_invalid(self):
+        slots = plugin.read_slots(status())
+        for mapping in ("[]", "[-1]", "[4]", "[true]", '["1"]', "{}"):
+            with self.subTest(mapping=mapping), self.assertRaises(ValueError):
+                plugin.tools_parameter(mapping, {0}, slots)
+
+    def test_empty_slot(self):
+        data = status()
+        data["zmod_color"]["slots"][0]["hasFilament"] = False
+        with self.assertRaises(ValueError):
+            plugin.tools_parameter("[0]", {0}, plugin.read_slots(data))
+
+    def test_exact_afc_color(self):
+        data = status()
+        data["AFC_stepper lane1"] = {"prep": True, "load": True, "color": "#ABCDEF",
+                                    "material": "PETG", "spool_id": 7}
+        self.assertEqual(plugin.read_slots(data)[1]["color"], "ABCDEFFF")
+        self.assertEqual(plugin.read_slots(data)[1]["material"], "PETG")
+
+    def test_two_ams_units(self):
+        data = status(8)
+        data["zmod_color"]["slots"][4]["hasFilament"] = False
+        ams = plugin.ams_payload(plugin.read_slots(data))
+        self.assertEqual(ams["ams_exist_bits"], "3")
+        self.assertEqual(ams["tray_exist_bits"], "EF")
+        self.assertEqual(ams["ams"][1]["tray"][0]["id"], "0")
+        self.assertEqual(ams["ams"][1]["tray"][0]["tray_type"], "")
+
+    def test_ifs_jacker_dynamic_topology(self):
+        for count in (4, 8, 12, 16):
+            with self.subTest(count=count):
+                slots = plugin.read_slots(status(count))
+                ams = plugin.ams_payload(slots)
+                self.assertEqual(len(ams["ams"]), count // 4)
+                self.assertEqual(ams["tray_exist_bits"], format((1 << count) - 1, "X"))
+                self.assertEqual(plugin.tools_parameter(f"[{count - 1},-1,0]", {0, 2}, slots),
+                                 f"{count},,1")
+        with self.assertRaises(ValueError):
+            plugin.read_slots(status(17))
+
+    def test_ifs_jacker_two_digit_lane(self):
+        data = status(16)
+        data["AFC_stepper lane12"] = {"prep": True, "load": True, "color": "#ABCDEF",
+                                     "material": "PETG", "spool_id": 12}
+        slots = plugin.read_slots(data)
+        self.assertEqual(slots[12]["color"], "ABCDEFFF")
+        self.assertEqual(plugin.tools_parameter("[11]", {0}, slots), "12")
+
+    def test_ifs_jacker_queries_two_digit_lanes(self):
+        client = plugin.Moonraker("localhost", 7125, False, "")
+        calls = []
+
+        def request(method, path):
+            calls.append(path)
+            if path == "/printer/objects/list":
+                return {"objects": ["gcode_macro _PRINT_FILE", "print_stats", "zmod_color",
+                                    "AFC_stepper lane9", "AFC_lane lane12", "AFC_stepper lane16"]}
+            return {"status": {"print_stats": {}, **status(16)}}
+
+        client.request = request
+        client.status()
+        for lane in ("AFC_stepper%20lane9", "AFC_lane%20lane12", "AFC_stepper%20lane16"):
+            self.assertIn(lane, calls[-1])
+
+    def test_incomplete_status_fails(self):
+        data = status()
+        data["zmod_color"]["slots"].pop()
+        with self.assertRaises(ValueError):
+            plugin.read_slots(data)
+
+    def test_single_tool(self):
+        self.assertIsNone(plugin.tools_parameter("", {0}, {}))
+        with self.assertRaises(ValueError):
+            plugin.tools_parameter("", {1}, {})
+
+    def test_used_filaments(self):
+        gcode = io.BytesIO(b"; filament used [g] = 2.5, 0, 0\n; filament used [mm] = 100, 0, 0.1\n")
+        self.assertEqual(plugin.used_filaments(gcode), {0, 2})
+        for bad in (b"G28\n", b"; filament used [g] = 0\n", b"; filament used [g] = nan\n"):
+            with self.assertRaises(ValueError):
+                plugin.used_filaments(io.BytesIO(bad))
+
+    def test_plate_is_not_silently_substituted(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = os.path.join(root, "job.3mf")
+            with zipfile.ZipFile(path, "w") as archive:
+                archive.writestr("Metadata/plate_2.gcode", "; filament used [g] = 0, 2\n")
+            self.assertEqual(plugin.print_source(path, 2), (True, {1}))
+            with self.assertRaises(KeyError):
+                plugin.print_source(path, 1)
+
+
+class PrintOptionsTests(unittest.TestCase):
+    def test_print_capabilities_for_all_models(self):
+        for ids in (plugin.MODEL_IDS, plugin.MODEL_IDS_26):
+            for name, model in ids.items():
+                with self.subTest(model=model):
+                    report = plugin.status_payload({}, {}, model)["print"]
+                    auto_pa = name in ("Flashforge Creator 5", "Flashforge Creator 5 Pro")
+                    self.assertEqual(report["support_bed_leveling"], 1)
+                    self.assertIs(report["support_flow_calibration"], auto_pa)
+                    self.assertEqual(bool(report["home_flag"] & (1 << 16)), auto_pa)
+                    self.assertFalse(report["support_timelapse"])
+
+    def test_external_spool_capability(self):
+        for ids in (plugin.MODEL_IDS, plugin.MODEL_IDS_26):
+            for name, model in ids.items():
+                for ifs in (False, True):
+                    data = status()
+                    data["zmod_color"]["ifs"] = ifs
+                    slots = plugin.read_slots(data)
+                    report = plugin.status_payload(data, slots, model)["print"]
+                    expected = name not in ("Flashforge Creator 5", "Flashforge Creator 5 Pro")
+                    if name == "Flashforge AD5X" and ifs:
+                        expected = False
+                    self.assertIs(report["support_external_spool"], expected)
+            self.assertTrue(plugin.status_payload({}, {}, ids["Flashforge AD5X"])["print"]["support_external_spool"])
+
+    def run_job(self, model, leveling, auto_pa, start=True, script_result="ok"):
+        agent = plugin.ZModAgent()
+        self.addCleanup(agent.on_unload)
+        fresh = {"print_stats": {"state": "standby"}}
+        calls = []
+
+        def request(method, path, data, **kwargs):
+            calls.append((path, data))
+            return script_result if path == "/printer/gcode/script" else "ok"
+
+        agent.model = model
+        agent.client = types.SimpleNamespace(status=lambda: fresh,
+            upload=lambda *args: "job.gcode", request=request)
+        agent.connected = True
+        params = types.SimpleNamespace(filename="job.gcode", plate_index=1,
+            ams_mapping="", project_name="job", task_bed_leveling=leveling,
+            task_flow_cali=auto_pa)
+        with patch.object(plugin, "print_source", return_value=(False, {0})):
+            result = agent._job(params, None, None, start)
+        return result, calls
+
+    def test_print_options_on_and_off(self):
+        for ids in (plugin.MODEL_IDS, plugin.MODEL_IDS_26):
+            for name, model in ids.items():
+                for leveling, auto_pa in ((True, True), (False, False), (True, False), (False, True)):
+                    with self.subTest(model=model, leveling=leveling, auto_pa=auto_pa):
+                        result, calls = self.run_job(model, leveling, auto_pa)
+                        script = f"SAVE_VARIABLE VARIABLE=print_leveling VALUE={int(leveling)}"
+                        if name in ("Flashforge Creator 5", "Flashforge Creator 5 Pro"):
+                            script += f"\nSAVE_VARIABLE VARIABLE=print_autopa VALUE={int(auto_pa)}"
+                        self.assertEqual(result, plugin.OK)
+                        self.assertEqual(calls, [
+                            ("/printer/gcode/script", {"script": script}),
+                            ("/printer/print/start", {"filename": "job.gcode"})])
+
+    def test_upload_only_does_not_change_print_options(self):
+        result, calls = self.run_job(plugin.MODEL_IDS["Flashforge Creator 5"], True, True, start=False)
+        self.assertEqual(result, plugin.OK)
+        self.assertEqual(calls, [])
+
+    def test_failed_options_do_not_start_print(self):
+        result, calls = self.run_job(plugin.MODEL_IDS["Flashforge Creator 5"], True, True,
+                                     script_result="error")
+        self.assertEqual(result, plugin.FAILED)
+        self.assertEqual([path for path, _ in calls], ["/printer/gcode/script"])
+
+
+class UploadTests(unittest.TestCase):
+    def test_multipart_relative_directory_and_confirmed_path(self):
+        client = plugin.Moonraker("localhost", 7125, False, "")
+        with tempfile.TemporaryDirectory() as root:
+            path = os.path.join(root, "source")
+            with open(path, "wb") as stream:
+                stream.write(b"G28")
+            for directory, name, plate in (("", "Cube.gcode", None),
+                    ("Тест/PETG 1", "Cube.gcode.3mf", 2)):
+                with self.subTest(directory=directory):
+                    conn = MagicMock()
+                    response = conn.getresponse.return_value
+                    response.status = 201
+                    remote = plugin.posixpath.join(directory, name)
+                    response.read.return_value = json.dumps({"item": {"path": remote, "root": "gcodes"},
+                        "print_started": False, "print_queued": False}).encode()
+                    with patch.object(client, "connection", return_value=conn):
+                        result = client.upload(path, name, plate, plugin.queue.SimpleQueue(),
+                                               threading.Event(), directory)
+                    self.assertEqual(result, remote)
+                    body = b"".join(call.args[0] for call in conn.send.call_args_list)
+                    self.assertIn(b'name="print"\r\n\r\nfalse', body)
+                    self.assertIn(('filename="' + name + '"').encode(), body)
+                    if directory:
+                        self.assertIn(('name="path"\r\n\r\n' + directory).encode(), body)
+                        self.assertIn(b'name="plateindex"\r\n\r\n2', body)
+                    else:
+                        self.assertNotIn(b'name="path"', body)
+
+    def test_invalid_upload_paths_do_not_connect(self):
+        client = plugin.Moonraker("localhost", 7125, False, "")
+        with patch.object(client, "connection") as connect:
+            for directory in ("/root", "../other", "x/../y", "x//y", "x/", "C:/x",
+                              "x\\y", "x\r\ny", "x/.", " x", "x "):
+                with self.subTest(directory=directory), self.assertRaises(ValueError):
+                    client.upload("unused", "Cube.gcode", None, plugin.queue.SimpleQueue(),
+                                  threading.Event(), directory)
+            connect.assert_not_called()
+
+    def test_wrong_upload_response_is_rejected(self):
+        client = plugin.Moonraker("localhost", 7125, False, "")
+        with tempfile.TemporaryDirectory() as root:
+            path = os.path.join(root, "source")
+            with open(path, "wb") as stream:
+                stream.write(b"G28")
+            for remote, remote_root in (("Cube.gcode", "gcodes"), ("../Cube.gcode", "gcodes"),
+                                        ("Models/Cube.gcode", "config")):
+                conn = MagicMock()
+                conn.getresponse.return_value.status = 201
+                conn.getresponse.return_value.read.return_value = json.dumps(
+                    {"item": {"path": remote, "root": remote_root}}).encode()
+                with patch.object(client, "connection", return_value=conn), self.assertRaises(RuntimeError):
+                    client.upload(path, "Cube.gcode", None, plugin.queue.SimpleQueue(),
+                                  threading.Event(), "Models")
+
+    def test_job_directory_and_timeout_without_retry(self):
+        for modern, start, state, filename, expected in (
+                (True, True, "printing", "Тест/Cube.gcode.3mf", plugin.OK),
+                (True, True, "paused", "Тест/Cube.gcode.3mf", plugin.FAILED),
+                (True, True, "printing", "other/Cube.gcode.3mf", plugin.FAILED),
+                (True, True, "standby", "Тест/Cube.gcode.3mf", plugin.FAILED),
+                (True, False, "standby", "", plugin.OK),
+                (False, True, "printing", "Cube.gcode.3mf", plugin.OK)):
+            with self.subTest(modern=modern, start=start, state=state, filename=filename):
+                agent = plugin.ZModAgent()
+                self.addCleanup(agent.on_unload)
+                calls, uploads = [], []
+                fresh = {"print_stats": {"state": "standby"}}
+
+                def upload(path, name, plate, progress, cancelled, directory):
+                    uploads.append((name, plate, directory))
+                    return plugin.posixpath.join(directory, name)
+
+                def request(method, path, data, **kwargs):
+                    calls.append((path, data))
+                    if path == "/printer/print/start":
+                        self.assertEqual(kwargs["timeout"], 120)
+                        fresh["print_stats"] = {"state": state, "filename": filename}
+                        raise TimeoutError("start timeout")
+                    return "ok"
+
+                agent.connected = True
+                agent.client = types.SimpleNamespace(status=lambda: fresh, upload=upload, request=request)
+                params = types.SimpleNamespace(filename="source.3mf", project_name="Cube",
+                    plate_index=2, ams_mapping="", ftp_folder="Тест",
+                    task_bed_leveling=False, task_flow_cali=False)
+                base = types.SimpleNamespace(supports_upload_directories=lambda: True) if modern else object
+                with patch.object(plugin.pa, "PrinterAgentBase", base), patch.object(
+                        plugin, "print_source", return_value=(True, {0})):
+                    self.assertEqual(agent._job(params, None, None, start), expected)
+                directory = "Тест" if modern else ""
+                self.assertEqual(uploads, [("Cube.gcode.3mf", 2, directory)])
+                if start:
+                    self.assertEqual(calls[-1], ("/printer/print/start",
+                        {"filename": plugin.posixpath.join(directory, "Cube.gcode.3mf"), "plateindex": "2"}))
+                    self.assertEqual(len(calls), 2)
+                else:
+                    self.assertEqual(calls, [])
+                self.assertTrue(agent.supports_upload_directories())
+
+
+class MonitorTests(unittest.TestCase):
+    def test_monitor_payload(self):
+        data = {"print_stats": {"state": "printing", "filename": "PETG/job.gcode",
+                                "print_duration": 120, "info": {"current_layer": 4, "total_layer": 20}},
+                "virtual_sdcard": {"progress": .25}, "toolhead": {"extruder": "extruder2"},
+                "extruder2": {"temperature": 240, "target": 245},
+                "fan_generic fanM106": {"speed": .5}, "gcode_move": {"speed_factor": .8},
+                "led chamber_led": {"color_data": [[0, 0, 0, 1]]}}
+        report = plugin.status_payload(data, {}, metadata={"thumbnails": [
+            {"width": 300, "relative_path": ".thumbs/job 300.png"}]}, web_url="http://printer")["print"]
+        self.assertEqual(report["mc_percent"], 25)
+        self.assertEqual(report["mc_remaining_time"], 6)
+        self.assertEqual((report["layer_num"], report["total_layer_num"]), (4, 20))
+        self.assertEqual(report["nozzle_temper"], 240)
+        self.assertEqual(report["fan_gear"], 128)
+        self.assertEqual(report["spd_mag"], 80)
+        self.assertEqual(report["lights_report"][0]["mode"], "on")
+        self.assertEqual(report["thumbnail_url"], "http://printer/server/files/gcodes/PETG/.thumbs/job%20300.png")
+
+    def test_camera_url(self):
+        agent = plugin.ZModAgent()
+        self.addCleanup(agent.on_unload)
+        self.assertEqual(agent.get_camera_url(), "")
+        agent.client = plugin.Moonraker("192.0.2.1", 7125, False, "")
+        agent.connected = True
+        self.assertEqual(agent.get_camera_stream_mode(), plugin.pa.CameraStreamMode.HTTP)
+        self.assertEqual(agent.get_camera_url(), "http://192.0.2.1/webcam/?action=stream")
+        agent.client = plugin.Moonraker("printer", 443, True, "")
+        self.assertEqual(agent.get_camera_stream_mode(), plugin.pa.CameraStreamMode.HTTPS)
+        self.assertEqual(agent.get_camera_url(), "https://printer:443/webcam/?action=stream")
+
+    def test_metadata_cache(self):
+        client = plugin.Moonraker("localhost", 7125, False, "")
+        with patch.object(client, "request", return_value={"estimated_time": 60}) as request:
+            self.assertEqual(client.print_metadata("PETG/job.gcode"), {"estimated_time": 60})
+            client.print_metadata("PETG/job.gcode")
+            request.assert_called_once()
+            client.print_metadata("other.gcode")
+            self.assertEqual(request.call_count, 2)
+            client.print_metadata("other.gcode", "complete")
+            client.print_metadata("other.gcode", "printing")
+            self.assertEqual(request.call_count, 3)
+            self.assertEqual(client.print_metadata(""), {})
+
+    def test_control_checks_state_and_device(self):
+        agent = plugin.ZModAgent()
+        self.addCleanup(agent.on_unload)
+        data = {"print_stats": {"state": "printing"}, "toolhead": {"homed_axes": "xyz", "extruder": "extruder"}}
+        calls = []
+        agent.client = types.SimpleNamespace(status=lambda: data,
+            request=lambda method, path, body: calls.append((path, body)) or "ok")
+        agent.connected, agent.dev_id = True, "printer"
+        self.assertEqual(agent.command_go_home("printer", False, False, 0, True), plugin.FAILED)
+        self.assertEqual(agent.command_axis_control("printer", "X", 1, 10, 600, True, False, 0, True), plugin.FAILED)
+        self.assertEqual(agent._control("other", endpoint="pause"), plugin.FAILED)
+        with agent.operation_lock:
+            self.assertEqual(agent._control("printer", endpoint="pause"), plugin.FAILED)
+        self.assertEqual(agent._control("printer", endpoint="resume"), plugin.FAILED)
+        self.assertEqual(calls, [])
+        self.assertEqual(agent.send_message("printer", '{"print":{"command":"pause"}}', 0, 0), plugin.OK)
+        self.assertEqual(calls[-1][0], "/printer/print/pause")
+        data["print_stats"]["state"] = "paused"
+        self.assertEqual(agent.command_go_home("printer", False, False, 0, True), plugin.FAILED)
+        self.assertEqual(agent.command_axis_control("printer", "X", 1, 10, 600, True, False, 0, True), plugin.OK)
+        self.assertEqual(calls[-1][1]["script"], "_CLIENT_LINEAR_MOVE X=10.000 F=600")
+        self.assertEqual(agent.command_axis_control("printer", "E", 1, 10, 600, True, False, 0, True), plugin.FAILED)
+        self.assertEqual(agent._control("printer", endpoint="resume"), plugin.OK)
+        self.assertEqual(calls[-1][0], "/printer/print/resume")
+
+    def test_auto_refill_capability_and_groups(self):
+        data = status(16)
+        data["zmod_color"]["ifs"] = True
+        items = data["zmod_color"]["slots"]
+        for item in items:
+            item["Material"], item["HEX"] = "PETG", "AABBCC"
+        for index in (0, 3, 15):
+            items[index]["Material"], items[index]["HEX"] = "PLA", "112233"
+        items[2]["hasFilament"] = False
+        items[4]["Material"] = "?"
+        items[5]["HEX"] = ""
+        # AFC не меняет родной критерий поиска аналога.
+        data["AFC_stepper lane4"] = {"prep": True, "load": True,
+                                    "material": "PLA", "color": "#998877"}
+        slots = plugin.read_slots(data)
+        for model in plugin.AD5X_MODELS:
+            report = plugin.status_payload(data, slots, model)["print"]
+            self.assertTrue(report["support_filament_backup"])
+            self.assertTrue(report["home_flag"] & (1 << 10))
+            self.assertIn((1 << 0) | (1 << 3) | (1 << 15), report["filam_bak"])
+            self.assertIn(sum(1 << i for i in (1, 6, 7, 8, 9, 10, 11, 12, 13, 14)),
+                          report["filam_bak"])
+        data["zmod_color"]["ifs"] = False
+        for model in plugin.AD5X_MODELS:
+            report = plugin.status_payload(data, slots, model)["print"]
+            self.assertFalse(report["support_filament_backup"])
+            self.assertFalse(report["home_flag"] & (1 << 10))
+            self.assertEqual(report["filam_bak"], [])
+        data = status()
+        for model in plugin.AUTO_PA_MODELS:
+            report = plugin.status_payload(data, plugin.read_slots(data), model)["print"]
+            self.assertTrue(report["support_filament_backup"])
+            self.assertEqual(report["filam_bak"], [15])
+        for model in (plugin.MODEL_IDS["Flashforge Adventurer 5M"],
+                      plugin.MODEL_IDS["Flashforge Adventurer 5M Pro"]):
+            report = plugin.status_payload({}, {}, model)["print"]
+            self.assertFalse(report["support_filament_backup"])
+            self.assertEqual(report["filam_bak"], [])
+
+    def test_chamber_heater_objects(self):
+        client = plugin.Moonraker("localhost", 7125, False, "")
+        calls = []
+        data = {"print_stats": {}, "heater_generic chamber_heater": {"temperature": 42.5, "target": 50},
+                "gcode_macro _T_HEATER": {}}
+
+        def request(method, path):
+            calls.append(path)
+            if path == "/printer/objects/list":
+                return {"objects": ["gcode_macro _PRINT_FILE", *data]}
+            return {"status": data}
+
+        client.request = request
+        self.assertEqual(client.status(), data)
+        self.assertIn("heater_generic%20chamber_heater", calls[-1])
+        self.assertIn("gcode_macro%20_T_HEATER", calls[-1])
+
+    def test_chamber_heater_status(self):
+        data = {"heater_generic chamber_heater": {"temperature": 42.5, "target": 50},
+                "gcode_macro _T_HEATER": {}}
+        for model in plugin.AUTO_PA_MODELS:
+            report = plugin.status_payload(data, {}, model)["print"]
+            self.assertTrue(report["support_chamber"])
+            self.assertTrue(report["support_chamber_temp_display"])
+            self.assertTrue(report["support_chamber_temp_edit"])
+            self.assertEqual(report["support_chamber_temp_edit_range"], [0, 65])
+            self.assertEqual(report["chamber_temper"], 42.5)
+            self.assertEqual(report["ctt"], 50)
+        model = plugin.MODEL_IDS["Flashforge Creator 5 Pro"]
+        for report in (plugin.status_payload({}, {}, model)["print"],
+                       plugin.status_payload(data, {}, plugin.MODEL_IDS["Flashforge AD5X"])["print"]):
+            self.assertFalse(report["support_chamber"])
+            self.assertFalse(report["support_chamber_temp_edit"])
+            self.assertNotIn("chamber_temper", report)
+        del data["gcode_macro _T_HEATER"]
+        report = plugin.status_payload(data, {}, model)["print"]
+        self.assertTrue(report["support_chamber_temp_display"])
+        self.assertFalse(report["support_chamber_temp_edit"])
+
+    def test_chamber_heater_commands(self):
+        agent = plugin.ZModAgent()
+        self.addCleanup(agent.on_unload)
+        agent.model = plugin.MODEL_IDS["Flashforge Creator 5 Pro"]
+        data = {"print_stats": {"state": "standby"},
+                "heater_generic chamber_heater": {"temperature": 42.5, "target": 50},
+                "gcode_macro _T_HEATER": {}}
+        calls = []
+        agent.client = types.SimpleNamespace(status=lambda: data,
+            request=lambda method, path, body: calls.append((path, body["script"])) or "ok")
+        agent.connected, agent.dev_id = True, "printer"
+
+        def send(temp, dev_id="printer"):
+            return agent.send_message(dev_id, json.dumps({"print": {
+                "command": "set_ctt", "ctt_val": temp}}), 0, 0)
+
+        for state in ("standby", "printing", "paused"):
+            data["print_stats"]["state"] = state
+            for temp in (50, 0, 65):
+                self.assertEqual(send(temp), plugin.OK)
+        for temp in (-1, 66, True, 50.5, "50", None):
+            self.assertEqual(send(temp), plugin.FAILED)
+        self.assertEqual(send(50, "other"), plugin.FAILED)
+        agent.model = plugin.MODEL_IDS["Flashforge AD5X"]
+        self.assertEqual(send(50), plugin.FAILED)
+        agent.model = plugin.MODEL_IDS["Flashforge Creator 5 Pro"]
+        del data["gcode_macro _T_HEATER"]
+        self.assertEqual(send(50), plugin.FAILED)
+        data["gcode_macro _T_HEATER"] = {}
+        del data["heater_generic chamber_heater"]
+        self.assertEqual(send(50), plugin.FAILED)
+        self.assertEqual(calls, [("/printer/gcode/script", f"_T_HEATER TEMP={temp}")
+                                 for temp in (50, 0, 65) * 3])
+
+    def test_chamber_light_commands(self):
+        agent = plugin.ZModAgent()
+        self.addCleanup(agent.on_unload)
+        data = {"print_stats": {"state": "standby"}}
+        calls = []
+        agent.client = types.SimpleNamespace(status=lambda: data,
+            request=lambda method, path, body: calls.append((path, body["script"])) or "ok")
+        agent.connected, agent.dev_id = True, "printer"
+
+        def send(mode, node="chamber_light", dev_id="printer"):
+            return agent.send_message(dev_id, json.dumps({"system": {
+                "command": "ledctrl", "led_node": node, "led_mode": mode}}), 0, 0)
+
+        for state in ("standby", "printing", "paused"):
+            data["print_stats"]["state"] = state
+            self.assertEqual(send("on"), plugin.OK)
+            self.assertEqual(send("off"), plugin.OK)
+        self.assertEqual(send("flashing"), plugin.FAILED)
+        self.assertEqual(send("on", "chamber_light2"), plugin.FAILED)
+        self.assertEqual(send("off", dev_id="other"), plugin.FAILED)
+        self.assertEqual(calls, [("/printer/gcode/script", script)
+                                 for script in ("LED_ON", "LED_OFF") * 3])
+
+    def test_chamber_light_state(self):
+        for white, mode in ((1, "on"), (0, "off")):
+            data = {"led chamber_led": {"color_data": [[0, 0, 0, white]]}}
+            self.assertEqual(plugin.status_payload(data, {})["print"]["lights_report"],
+                             [{"node": "chamber_light", "mode": mode}])
+
+    def test_no_arbitrary_gcode(self):
+        agent = plugin.ZModAgent()
+        self.addCleanup(agent.on_unload)
+        agent.connected, agent.dev_id = True, "printer"
+        self.assertEqual(agent.send_message("printer", '{"print":{"command":"gcode_line","param":"G28"}}', 0, 0), plugin.FAILED)
+
+
+class FilamentControlTests(unittest.TestCase):
+    def setUp(self):
+        self.agent = plugin.ZModAgent()
+        self.addCleanup(self.agent.on_unload)
+        self.data = status()
+        self.data["print_stats"] = {"state": "standby"}
+        self.data["zmod_color"]["active_tool_id"] = 3
+        self.calls = []
+        self.agent.client = types.SimpleNamespace(status=lambda: self.data,
+            request=lambda method, path, body, **kwargs: self.calls.append(body["script"]) or "ok")
+        self.agent.connected, self.agent.dev_id = True, "printer"
+        self.agent.model = plugin.MODEL_IDS["Flashforge Creator 5 Pro"]
+
+    def message(self, unit, slot, target):
+        return self.agent.send_message("printer", json.dumps({"print": {
+            "command": "ams_change_filament", "ams_id": unit, "slot_id": slot, "target": target}}), 0, 0)
+
+    def wait_filament(self):
+        self.agent.filament_pool.submit(lambda: None).result(timeout=5)
+
+    def test_creator_select_load_unload(self):
+        for model in ("Flashforge Creator 5", "Flashforge Creator 5 Pro"):
+            self.agent.model = plugin.MODEL_IDS[model]
+            self.calls.clear()
+            self.assertEqual(self.agent.command_ams_select_tray("printer", "3", 0, True), plugin.OK)
+            self.wait_filament()
+            self.assertEqual(self.message(0, 3, 3), plugin.OK)
+            self.wait_filament()
+            self.assertEqual(self.message(0, 255, 255), plugin.OK)
+            self.wait_filament()
+            self.assertEqual(self.message(0, 0, 0), plugin.OK)
+            self.wait_filament()
+            self.assertEqual(self.calls, ["_T_IN T=3", "_T_IN_ZCOLOR SLOT=4 NAPR=1 HIDE=1",
+                                          "_T_OUT", "_T_IN_ZCOLOR SLOT=1 NAPR=1 HIDE=1"])
+
+    def test_ad5x_jacker_slots(self):
+        self.agent.model = plugin.MODEL_IDS_26["Flashforge AD5X"]
+        self.data["zmod_color"] = status(16)["zmod_color"]
+        self.data["zmod_color"]["active_tool_id"] = 11
+        self.assertEqual(self.agent.command_ams_select_tray("printer", "11", 0, True), plugin.OK)
+        self.wait_filament()
+        self.assertEqual(self.calls, [])
+        self.assertEqual(self.message(2, 3, 11), plugin.OK)
+        self.wait_filament()
+        self.assertEqual(self.message(2, 255, 255), plugin.OK)
+        self.wait_filament()
+        self.assertEqual(self.calls, ["IN_ZCOLOR SLOT=12 NAPR=0", "IN_ZCOLOR SLOT=12 NAPR=1"])
+
+    def test_reject_busy_invalid_and_unknown_active_slot(self):
+        for state in ("printing", "paused", "error"):
+            self.data["print_stats"]["state"] = state
+            self.assertEqual(self.agent.command_ams_select_tray("printer", "3", 0, True), plugin.OK)
+            self.wait_filament()
+            self.assertEqual(self.message(0, 3, 3), plugin.OK)
+            self.wait_filament()
+            self.assertEqual(self.calls, [])
+        self.data["print_stats"]["state"] = "standby"
+        self.assertEqual(self.message(0, 3, 2), plugin.FAILED)
+        self.assertEqual(self.message(255, 0, 0), plugin.FAILED)
+        self.assertEqual(self.message(1, 255, 255), plugin.OK)
+        self.wait_filament()
+        self.assertEqual(self.agent.command_ams_select_tray("printer", "4", 0, True), plugin.OK)
+        self.wait_filament()
+        for active in (-1, -2, 16):
+            self.data["zmod_color"]["active_tool_id"] = active
+            self.assertEqual(self.message(0, 255, 255), plugin.OK)
+            self.wait_filament()
+        self.assertEqual(self.calls, [])
+
+    def test_filament_does_not_wait_and_blocks_conflicting_commands(self):
+        started, release, completed = threading.Event(), threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+
+        def request(method, path, body, **kwargs):
+            self.calls.append(body["script"])
+            started.set()
+            release.wait(timeout=5)
+            completed.set()
+            return "ok"
+
+        self.agent.client.request = request
+        self.assertEqual(self.message(0, 3, 3), plugin.OK)
+        self.assertTrue(started.wait(timeout=2))
+        self.assertFalse(completed.is_set())
+        self.assertEqual(self.message(0, 255, 255), plugin.FAILED)
+        self.assertEqual(self.agent.command_go_home("printer", False, False, 0, True), plugin.FAILED)
+        self.assertIs(self.agent.pool.submit(self.agent.client.status).result(timeout=2), self.data)
+        release.set()
+        self.wait_filament()
+        self.assertTrue(completed.is_set())
+        self.assertEqual(self.message(0, 255, 255), plugin.OK)
+        self.wait_filament()
+        self.assertEqual(self.calls, ["_T_IN_ZCOLOR SLOT=4 NAPR=1 HIDE=1", "_T_OUT"])
+
+    def test_filament_timeout_is_not_retried_and_releases_lock(self):
+        def request(method, path, body, **kwargs):
+            self.calls.append(body["script"])
+            raise TimeoutError("macro timeout")
+
+        self.agent.client.request = request
+        self.assertEqual(self.message(0, 3, 3), plugin.OK)
+        self.wait_filament()
+        self.assertEqual(self.calls, ["_T_IN_ZCOLOR SLOT=4 NAPR=1 HIDE=1"])
+        self.assertFalse(self.agent.operation_lock.locked())
+
+    def test_filament_does_not_send_after_disconnect(self):
+        def disconnected_status():
+            self.agent.disconnect_printer()
+            return self.data
+
+        self.agent.client.status = disconnected_status
+        self.assertEqual(self.message(0, 3, 3), plugin.OK)
+        self.wait_filament()
+        self.assertEqual(self.calls, [])
+        self.assertFalse(self.agent.operation_lock.locked())
+
+    def test_refresh_rfid_updates_slot_data_without_motion(self):
+        self.agent.slots = plugin.read_slots(self.data)
+        entered, release = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+
+        def fresh_status():
+            entered.set()
+            release.wait(timeout=5)
+            return self.data
+
+        self.agent.client.status = fresh_status
+        with patch.object(self.agent, "_publish") as publish:
+            self.assertEqual(self.agent.command_ams_refresh_rfid("printer", -1, 3, 0, True), plugin.OK)
+            self.assertTrue(entered.wait(timeout=2))
+            self.assertEqual(self.agent.command_ams_refresh_rfid("printer", 0, 3, 0, True), plugin.OK)
+            self.assertEqual(self.agent.command_ams_refresh_rfid("other", -1, 3, 0, True), plugin.FAILED)
+            self.assertEqual(self.agent.command_ams_refresh_rfid("printer", -1, 4, 0, True), plugin.FAILED)
+            self.assertEqual(self.agent.command_ams_refresh_rfid("printer", 0, 4, 0, True), plugin.FAILED)
+            publish.assert_not_called()
+            release.set()
+            self.agent.refresh_future.result(timeout=5)
+            publish.assert_called_once_with(self.agent.generation, self.data)
+            self.assertEqual(self.agent.command_ams_refresh_rfid("printer", 0, 3, 0, True), plugin.OK)
+            self.agent.refresh_future.result(timeout=5)
+            self.assertEqual(publish.call_count, 2)
+        self.assertEqual(self.calls, [])
+
+    def test_active_tray_report(self):
+        slots = plugin.read_slots(self.data)
+        self.assertEqual(plugin.status_payload(self.data, slots)["print"]["ams"]["tray_now"], "3")
+        self.data["zmod_color"]["active_tool_id"] = -1
+        self.assertEqual(plugin.status_payload(self.data, slots)["print"]["ams"]["tray_now"], "255")
+        self.data["zmod_color"]["active_tool_id"] = -2
+        self.assertNotIn("tray_now", plugin.status_payload(self.data, slots)["print"]["ams"])
+
+
+class PresetTests(unittest.TestCase):
+    def setUp(self):
+        self.values = {"printer_model": "Flashforge Creator 5", "print_host": "192.0.2.10",
+                       "printer_agent": "", "printhost_apikey": ""}
+        self.preset = types.SimpleNamespace(name="My custom C5", is_user=lambda: True,
+                                            config_value=self.values.get)
+        self.edits = []
+        self.tx = types.SimpleNamespace(target_name=self.preset.name,
+            set=lambda k, v: self.edits.append((k, v)), commit=lambda: self.edits.append("commit"))
+        self.version = "2.5.3"
+        self.host = types.SimpleNamespace(app_info=lambda: {"version": self.version},
+            preset_bundle=lambda: types.SimpleNamespace(
+            current_printer_preset=lambda: self.preset),
+            preset=types.SimpleNamespace(printer=types.SimpleNamespace(begin_update=lambda: self.tx)))
+        self.host_patch = patch.object(plugin.orca, "host", self.host, create=True)
+        self.host_patch.start()
+        self.addCleanup(self.host_patch.stop)
+
+    def test_inherited_models(self):
+        for model, model_id in plugin.MODEL_IDS.items():
+            self.values["printer_model"] = model
+            self.assertEqual(plugin.auto_preset_snapshot()[1], model)
+            self.assertEqual(plugin.printer_model_id(model), model_id)
+        self.assertEqual(plugin.printer_model_id("Flashforge Creator 5", "2.5.3"), "Flashforge-Creator-5")
+        self.assertEqual(plugin.printer_model_id("Flashforge Creator 5 Pro", "2.5.3"), "Flashforge-Creator-5-Pro")
+        for model, model_id in plugin.MODEL_IDS_26.items():
+            self.assertEqual(plugin.printer_model_id(model, "2.6.0-dev"), model_id)
+            self.assertEqual(plugin.printer_model_id(model_id, "2.5.3"), plugin.MODEL_IDS[model])
+            self.assertEqual(plugin.printer_model_id(plugin.MODEL_IDS[model], "2.6.0-dev"), model_id)
+
+    def test_installed_profile_overrides_orca_version(self):
+        for version in ("2.5.3", "2.6.0-dev"):
+            for ids in (plugin.MODEL_IDS, plugin.MODEL_IDS_26):
+                for name, model_id in ids.items():
+                    with self.subTest(version=version, model=model_id), tempfile.TemporaryDirectory() as root:
+                        directory = os.path.join(root, "Flashforge", "machine")
+                        os.makedirs(directory)
+                        with open(os.path.join(directory, name + ".json"), "w", encoding="utf-8") as stream:
+                            json.dump({"type": "machine_model", "name": name, "model_id": model_id}, stream)
+                        preset = types.SimpleNamespace(is_system=True, file=os.path.join(directory, name + " nozzle.json"),
+                                                       config_value=lambda key: name)
+                        collection = types.SimpleNamespace(size=lambda: 1, preset=lambda index: preset)
+                        bundle = types.SimpleNamespace(printers=collection, current_printer_preset=lambda: self.preset)
+                        with patch.object(self.host, "preset_bundle", return_value=bundle):
+                            self.values["printer_model"] = name
+                            self.version = version
+                            agent = plugin.ZModAgent()
+                            self.addCleanup(agent.on_unload)
+                            events = []
+                            agent.callbacks["ssdp"] = lambda payload: events.append(json.loads(payload))
+                            self.assertTrue(agent.start_discovery(True, False))
+                            self.assertEqual(events[-1]["dev_type"], model_id)
+                            params = types.SimpleNamespace(host="192.0.2.10", port=7125,
+                                use_ssl=False, password="", dev_id="saved")
+                            with patch.object(plugin.threading, "Thread"):
+                                self.assertEqual(agent.connect_printer(params), plugin.OK)
+                            self.assertEqual(agent.model, model_id)
+
+    def test_cache_only_profiles_override_orca_version(self):
+        name = "Flashforge Creator 5 Pro"
+        for header_size in (20, 24):
+            for stamp, ids in ((b"02.04.00.14", plugin.MODEL_IDS),
+                               (b"02.04.00.15", plugin.MODEL_IDS_26)):
+                with self.subTest(header_size=header_size, stamp=stamp), tempfile.TemporaryDirectory() as root:
+                    directory = os.path.join(root, "Flashforge", "machine")
+                    os.makedirs(directory)
+                    body = (b"\x02\x00\x00\x00" + (10).to_bytes(8, "little") + b"Flashforge"
+                            + len(stamp).to_bytes(8, "little") + stamp)
+                    with open(os.path.join(root, "Flashforge.opc"), "wb") as stream:
+                        stream.write(b"ZCRO\x02\x00\x00\x00" + bytes(header_size - 8) + body)
+                    preset = types.SimpleNamespace(is_system=True, file=os.path.join(directory, name + " nozzle.json"),
+                                                   config_value=lambda key: name)
+                    collection = types.SimpleNamespace(size=lambda: 1, preset=lambda index: preset)
+                    bundle = types.SimpleNamespace(printers=collection)
+                    with patch.object(self.host, "preset_bundle", return_value=bundle):
+                        self.assertEqual(plugin.installed_model_id(name, "2.5.3"), ids[name])
+                        self.assertEqual(plugin.installed_model_id(name, "2.6.0-dev"), ids[name])
+
+    def test_model_identity_on_saved_connection(self):
+        for model, model_id in plugin.MODEL_IDS.items():
+            with self.subTest(model=model):
+                self.values["printer_model"] = model
+                agent = plugin.ZModAgent()
+                self.addCleanup(agent.on_unload)
+                events = []
+                for key in ("ssdp", "connect", "printer", "local"):
+                    agent.callbacks[key] = lambda *args, key=key: events.append((key, args))
+                params = types.SimpleNamespace(host="192.0.2.10", port=7125,
+                    use_ssl=False, password="", dev_id="saved-device")
+                with patch.object(plugin.threading, "Thread"):
+                    self.assertEqual(agent.connect_printer(params), plugin.OK)
+                self.assertTrue(agent._publish(agent.generation, status()))
+                self.assertEqual([key for key, _ in events], ["ssdp", "connect", "printer", "local"])
+                announced = json.loads(events[0][1][0])
+                self.assertEqual(announced["dev_id"], "saved-device")
+                self.assertEqual(announced["dev_type"], model_id)
+                self.assertEqual(announced["dev_ip"], "192.0.2.10:7125")
+                self.assertEqual(json.loads(events[-1][1][1])["print"]["printer_type"], model_id)
+                agent.send_message("saved-device", '{"pushing":{"command":"pushall"}}', 0, 0)
+                self.assertEqual(json.loads(events[-1][1][1])["print"]["printer_type"], model_id)
+
+    def test_discovery_uses_orca_device_id_and_preserves_port(self):
+        agent = plugin.ZModAgent()
+        self.addCleanup(agent.on_unload)
+        events = []
+        agent.callbacks["ssdp"] = lambda payload: events.append(json.loads(payload))
+        for value, port, dev_id, address in (
+                ("192.0.2.10", "", "192.0.2.10", "192.0.2.10:7125"),
+                ("192.0.2.10:7125", "", "192.0.2.10:7125", "192.0.2.10:7125"),
+                ("192.0.2.10", "8123", "192.0.2.10:8123", "192.0.2.10:8123"),
+                ("https://printer:443", "", "printer:443", "https://printer:443")):
+            with self.subTest(value=value, port=port):
+                self.values.update(print_host=value, printhost_port=port)
+                self.assertTrue(agent.start_discovery(True, False))
+                self.assertEqual(events[-1]["dev_id"], dev_id)
+                self.assertEqual(events[-1]["dev_ip"], address)
+                self.assertEqual(events[-1]["dev_type"], plugin.MODEL_IDS["Flashforge Creator 5"])
+
+    def test_discovery_uses_model_ids_for_orca_version(self):
+        agent = plugin.ZModAgent()
+        self.addCleanup(agent.on_unload)
+        events = []
+        agent.callbacks["ssdp"] = lambda payload: events.append(json.loads(payload))
+        self.values["printer_model"] = "Flashforge Creator 5 Pro"
+        for version, model_id in (("2.5.3", "Flashforge-Creator-5-Pro"),
+                                  ("2.6.0-dev", "flashforge-flashforge-creator-5-pro")):
+            with self.subTest(version=version):
+                self.version = version
+                self.assertTrue(agent.start_discovery(True, False))
+                self.assertEqual(events[-1]["dev_type"], model_id)
+
+    def test_required_callbacks_are_registered(self):
+        agent = plugin.ZModAgent()
+        self.addCleanup(agent.on_unload)
+        callback = lambda *args: None
+        for method, key in (("set_on_subscribe_failure_fn", "subscribe_failure"),
+                            ("set_on_message_fn", "message"),
+                            ("set_on_user_message_fn", "user_message"),
+                            ("set_queue_on_main_fn", "queue_on_main"),
+                            ("set_server_callback", "server_error")):
+            self.assertEqual(getattr(agent, method)(callback), plugin.OK)
+            self.assertIs(agent.callbacks[key], callback)
+
+    def test_connect_uses_separate_preset_port(self):
+        self.values["printhost_port"] = "8123"
+        agent = plugin.ZModAgent()
+        self.addCleanup(agent.on_unload)
+        params = types.SimpleNamespace(host="192.0.2.10", port="8123",
+            use_ssl=False, password="", dev_id="192.0.2.10:8123")
+        with patch.object(plugin.threading, "Thread"):
+            self.assertEqual(agent.connect_printer(params), plugin.OK)
+        self.assertEqual(agent.client.port, 8123)
+
+    def test_different_endpoint_is_not_assigned_preset_model(self):
+        agent = plugin.ZModAgent()
+        self.addCleanup(agent.on_unload)
+        params = types.SimpleNamespace(host="192.0.2.11", port=7125,
+            use_ssl=False, password="", dev_id="other-device")
+        self.assertEqual(agent.connect_printer(params), plugin.FAILED)
+        self.assertIsNone(agent.client)
+
+    def test_skip_unrelated_and_custom_agent(self):
+        self.values["printer_model"] = "Other printer"
+        self.assertIsNone(plugin.auto_preset_snapshot())
+        self.values["printer_model"] = "Flashforge Creator 5"
+        for agent in ("zmod", "custom"):
+            self.values["printer_agent"] = agent
+            self.assertIsNone(plugin.auto_preset_snapshot())
+
+    def test_skip_system_and_no_host(self):
+        self.preset.is_user = lambda: False
+        self.assertIsNone(plugin.auto_preset_snapshot())
+        self.preset.is_user = lambda: True
+        self.values["print_host"] = ""
+        self.assertIsNone(plugin.auto_preset_snapshot())
+
+    def test_verify_zmod_before_assignment(self):
+        snapshot = plugin.auto_preset_snapshot()
+        with patch.object(plugin.Moonraker, "request", return_value={"objects": [
+                "gcode_macro ZFLASH", "gcode_macro _PRINT_FILE"]}) as request:
+            self.assertTrue(plugin.assign_verified_preset(snapshot, lambda: True))
+            request.assert_called_once_with("GET", "/printer/objects/list", timeout=4)
+        self.assertEqual(self.edits, [("printer_agent", "zmod"), "commit"])
+
+    def test_stock_printer_is_untouched(self):
+        with patch.object(plugin.Moonraker, "request", return_value={"objects": [
+                "gcode_macro _PRINT_FILE"]}):
+            self.assertFalse(plugin.assign_verified_preset(plugin.auto_preset_snapshot(), lambda: True))
+        self.assertEqual(self.edits, [])
+
+    def test_stale_selection_or_target_is_untouched(self):
+        snapshot = plugin.auto_preset_snapshot()
+        with patch.object(plugin.Moonraker, "request", return_value={"objects": [
+                "gcode_macro ZFLASH", "gcode_macro _ZSDCARD_PRINT_FILE"]}):
+            self.assertFalse(plugin.assign_verified_preset(snapshot, lambda: False))
+            self.values["print_host"] = "192.0.2.11"
+            self.assertFalse(plugin.assign_verified_preset(snapshot, lambda: True))
+            self.values["print_host"] = "192.0.2.10"
+            self.tx.target_name = "Different profile"
+            self.assertFalse(plugin.assign_verified_preset(snapshot, lambda: True))
+        self.assertEqual(self.edits, [])
+
+    def test_host_parsing(self):
+        self.assertEqual(plugin.probe_endpoint("192.0.2.10"), ("192.0.2.10", 7125, False))
+        self.assertEqual(plugin.probe_endpoint("https://printer:443"), ("printer", 443, True))
+        self.assertEqual(plugin.probe_endpoint("printer:7125", "8123"), ("printer", 8123, False))
+        with self.assertRaises(ValueError):
+            plugin.probe_endpoint("printer", "65536")
+        self.assertEqual(plugin.probe_endpoint("http://[2001:db8::1]:7125"), ("2001:db8::1", 7125, False))
+        for value in ("ftp://printer", "http://user:pass@printer", "http://printer/path"):
+            with self.assertRaises(ValueError):
+                plugin.probe_endpoint(value)
+
+
+if __name__ == "__main__":
+    unittest.main()
