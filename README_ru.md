@@ -1,6 +1,6 @@
 # Z-Mod Printer Agent
 
-![Z-Mod](plugin.png)
+<img src="https://raw.githubusercontent.com/ghzserg/zmod_orca/main/plugin.png" alt="Z-Mod" width="180" />
 
 [English](README.md) · [Документация Z-Mod](https://wiki.zmod.link/ru/) · [Сообщить об ошибке](https://github.com/ghzserg/zmod_orca/issues)
 
