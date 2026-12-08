@@ -681,6 +681,59 @@ class FilamentControlTests(unittest.TestCase):
         self.assertEqual(self.calls, [])
         self.assertFalse(self.agent.operation_lock.locked())
 
+    def test_edit_native_filament_and_creator_palette(self):
+        self.data["zmod_color"].update(valid_types=["PLA", "PETG", "SILK"],
+                                        hidden_types=[], palette=["FFFFFF", "000000", "FF0000"])
+        def request(method, path, body, **kwargs):
+            script = body["script"]
+            self.calls.append(script)
+            self.data["zmod_color"]["slots"][3].update(Material="SILK", HEX="FF0000")
+            return "ok"
+
+        self.agent.client.request = request
+        payload = {"command": "ams_filament_setting", "ams_id": 0, "slot_id": 3,
+                   "tray_id": 3, "tray_type": "PLA Silk", "tray_color": "FE0102FF"}
+        self.assertEqual(self.agent.send_message("printer", json.dumps({"print": payload}), 0, 0), plugin.OK)
+        self.wait_filament()
+        self.assertEqual(self.calls, ["CHANGE_ZCOLOR SLOT=4 TYPE=SILK HEX=FF0000\n"
+                                      "RESPOND TYPE=command MSG=action:prompt_end"])
+
+    def test_edit_jacker_slot_and_reject_invalid_settings(self):
+        self.agent.model = plugin.MODEL_IDS["Flashforge AD5X"]
+        self.data["zmod_color"] = status(16)["zmod_color"]
+        self.data["zmod_color"].update(valid_types=["PLA", "PETG"], hidden_types=[])
+        def request(method, path, body, **kwargs):
+            self.calls.append(body["script"])
+            self.data["zmod_color"]["slots"][11].update(Material="PETG", HEX="123456")
+            return "ok"
+        self.agent.client.request = request
+        payload = {"command": "ams_filament_setting", "ams_id": 2, "slot_id": 3,
+                   "tray_id": 3, "tray_type": "PETG", "tray_color": "123456FF"}
+
+        def send(**changes):
+            return self.agent.send_message("printer", json.dumps({"print": {**payload, **changes}}), 0, 0)
+
+        self.assertEqual(send(tray_color="123"), plugin.FAILED)
+        self.assertEqual(send(tray_id=1), plugin.FAILED)
+        self.assertEqual(send(cols=["123456FF", "FFFFFFFF"]), plugin.FAILED)
+        self.assertEqual(send(tray_type="PETG\\nG28"), plugin.OK)
+        self.wait_filament()
+        self.assertEqual(self.calls, [])
+        self.data["print_stats"]["state"] = "printing"
+        self.assertEqual(send(), plugin.OK)
+        self.wait_filament()
+        self.assertEqual(self.calls, [])
+        self.data["print_stats"]["state"] = "standby"
+        self.data["AFC_stepper lane12"] = {"spool_id": 7, "material": "PLA"}
+        self.assertEqual(send(), plugin.OK)
+        self.wait_filament()
+        self.assertEqual(self.calls, [])
+        del self.data["AFC_stepper lane12"]
+        self.assertEqual(send(), plugin.OK)
+        self.wait_filament()
+        self.assertEqual(self.calls, ["CHANGE_ZCOLOR SLOT=12 TYPE=PETG HEX=123456\n"
+                                      "RESPOND TYPE=command MSG=action:prompt_end"])
+
     def test_refresh_rfid_updates_slot_data_without_motion(self):
         self.agent.slots = plugin.read_slots(self.data)
         entered, release = threading.Event(), threading.Event()
