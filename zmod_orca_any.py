@@ -1273,6 +1273,112 @@ class ZModAgent(pa.PrinterAgentBase):
         return self._job(params, update_fn, cancel_fn, False)
 
 
+# G-code из документации Z-Mod: Setup, Main и TimeLapse.
+ZMOD_HEADER = (
+    "; estimated printing time (normal mode) = {print_time_day}d {print_time_hour}h {print_time_minute}m {print_time_sec}s",
+    "; ZMOD_BOUNDS {first_layer_print_min[0]} {first_layer_print_min[1]} {first_layer_print_max[0]} {first_layer_print_max[1]}",
+)
+ZMOD_GCODE = {
+    "machine_start_gcode": (
+        "START_PRINT EXTRUDER_TEMP=[nozzle_temperature_initial_layer] BED_TEMP=[bed_temperature_initial_layer_single] MESH=[bed_temperature_initial_layer_single]\n"
+        '{single_extruder_multi_material ? "; T0" : "T" + initial_extruder}\n'
+        "M190 S[bed_temperature_initial_layer_single]\n"
+        "M104 S[nozzle_temperature_initial_layer] T{single_extruder_multi_material ? 0 : initial_extruder}\n"
+        "SET_PRINT_STATS_INFO TOTAL_LAYER=[total_layer_count]"
+    ),
+    "machine_end_gcode": "END_PRINT",
+    "before_layer_change_gcode": "SET_PRINT_STATS_INFO CURRENT_LAYER={layer_num + 1}",
+    "time_lapse_gcode": "TIMELAPSE_TAKE_FRAME",
+}
+GCODE_LABELS = {
+    "machine_start_gcode": "Start G-code",
+    "machine_end_gcode": "End G-code",
+    "before_layer_change_gcode": "Before layer change G-code",
+    "file_start_gcode": "File header G-code",
+    "time_lapse_gcode": "Timelapse G-code",
+    "use_3mf": "Use 3MF instead of G-code",
+}
+
+
+def serialize_gcode(code):
+    # ConfigOptionString использует C-style escaping, а не JSON.
+    return code.replace("\\", "\\\\").replace('"', '\\"').replace("\r", "\\r").replace("\n", "\\n")
+
+
+def deserialize_gcode(code):
+    return re.sub(r'\\([nr"\\])', lambda m: {"n": "\n", "r": "\r", '"': '"', "\\": "\\"}[m[1]], code)
+
+
+def zmod_gcode_updates(current):
+    desired = dict(ZMOD_GCODE, use_3mf="1")
+    header = deserialize_gcode(current["file_start_gcode"])
+    # Сохраняем остальные строки заголовка; исправляем старые строки метаданных без дубликатов.
+    lines = header.splitlines(keepends=True)
+    for prefix, line in zip(("; estimated printing time (normal mode)", "; ZMOD_BOUNDS"), ZMOD_HEADER):
+        matches = [i for i, old in enumerate(lines) if old.lstrip().startswith(prefix)]
+        if matches:
+            first = matches[0]
+            lines[first] = line + ("\n" if lines[first].endswith(("\r", "\n")) else "")
+            for i in reversed(matches[1:]):
+                del lines[i]
+        else:
+            if lines and not lines[-1].endswith(("\r", "\n")):
+                lines[-1] += "\n"
+            lines.append(line + "\n")
+    desired["file_start_gcode"] = "".join(lines)
+    return {key: serialize_gcode(value) for key, value in desired.items()
+            if deserialize_gcode(current[key]).rstrip("\r\n") != value.rstrip("\r\n")}
+
+
+def gcode_profile_snapshot():
+    preset = orca.host.preset_bundle().current_printer_preset()
+    if not preset.is_user():
+        raise ValueError("Select a saved user printer profile first.")
+    model, host, port = (str(preset.config_value(key) or "").strip('"')
+                         for key in ("printer_model", "print_host", "printhost_port"))
+    if not printer_model_id(model) or not host:
+        raise ValueError("Select a supported Flashforge profile with a Z-Mod printer address.")
+    values = {key: preset.config_value(key) for key in GCODE_LABELS}
+    if any(value is None for value in values.values()):
+        raise ValueError("This OrcaSlicer build does not expose all required G-code settings.")
+    return preset.name, model, host, port, values
+
+
+class ConfigureZModGcode(orca.script.ScriptPluginCapabilityBase):
+    def get_name(self):
+        return "Configure Z-Mod G-code"
+
+    def execute(self):
+        try:
+            snapshot = gcode_profile_snapshot()
+            name, model, host, port, current = snapshot
+            client = Moonraker(*probe_endpoint(host, port))
+            names = client.request("GET", "/printer/objects/list", timeout=4)["objects"]
+            if not has_zmod_macros(names):
+                raise ValueError("Z-Mod print macros not found.")
+            ui = orca.host.ui
+            updates = zmod_gcode_updates(current)
+            if not updates:
+                return orca.ExecutionResult.success("Z-Mod G-code is already configured.")
+            preview = "\n\n".join(GCODE_LABELS[key] + ":\n" + ("Enabled" if key == "use_3mf" else deserialize_gcode(value))
+                                  for key, value in updates.items())
+            if ui.message(f'Update printer profile "{name}"?\nChanged fields will be replaced as shown.'
+                          f'\n\n{preview}\n\nSave the profile after applying the changes.',
+                          self.get_name(), "yes_no", "warning") != "yes":
+                return orca.ExecutionResult.success("No changes applied.")
+            if gcode_profile_snapshot() != snapshot:
+                raise RuntimeError("Printer profile changed; run the action again.")
+            tx = orca.host.preset.printer.begin_update()
+            if tx.target_name != name or gcode_profile_snapshot() != snapshot:
+                raise RuntimeError("Printer profile changed; run the action again.")
+            for key, value in updates.items():
+                tx.set(key, value)
+            tx.commit()
+            return orca.ExecutionResult.success("Z-Mod G-code updated. Save the printer profile and slice again.")
+        except Exception as exc:
+            return orca.ExecutionResult.failure(orca.PluginResult.RecoverableError, str(exc))
+
+
 @orca.plugin
 class ZModPlugin(orca.base):
     def register_capabilities(self):
@@ -1281,3 +1387,4 @@ class ZModPlugin(orca.base):
             root = os.path.join(root, f"orcaslicer_{os.getuid()}")
         orca.request_permissions(fs_read=[os.path.join(root, "orcaslicer_model", "*")], threading=True)
         orca.register_capability(ZModAgent)
+        orca.register_capability(ConfigureZModGcode)
