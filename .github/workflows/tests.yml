@@ -13,5 +13,9 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+      - name: Check catalog description
+        run: |
+          cmp README.md description.md
+          python -c 'from pathlib import Path; text = Path("description.md").read_text(encoding="utf-8"); assert 100 <= len(text) <= 10000, "Invalid Orca Cloud description length"'
       - run: python -m py_compile zmod_orca_any.py
       - run: python -m unittest discover -s tests -v
