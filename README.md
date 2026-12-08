@@ -97,6 +97,8 @@ The following improvements require an OrcaSlicer build containing the correspond
 
 Without these changes, the plugin retains the older Orca behavior. Chamber temperature target control is independent of the current-temperature display fix.
 
+Related upstream fix: [#18247](https://github.com/OrcaSlicer/OrcaSlicer/pull/18247) switches OrcaSlicer's built-in Moonraker Printer Agent from direct `SDCARD_PRINT_FILE` to `/printer/print/start` and allows up to 120 seconds for startup. Upload-only behavior is unchanged. Z-Mod Printer Agent already uses the Moonraker print start API and does not require this patch.
+
 Direct external-spool control, the native storage tab, timelapse, additional fan controls, and standalone hardware calibration are not implemented. Use the Z-Mod web interface or printer UI for those operations. Arbitrary G-code is not forwarded by the agent.
 
 ## Feedback
