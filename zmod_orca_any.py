@@ -261,11 +261,10 @@ def used_filaments(stream):
 
 
 class Moonraker:
-    def __init__(self, host, port, secure, key):
+    def __init__(self, host, port, secure):
         self.host = host
         self.port = int(port or 7125) or 7125
         self.secure = secure
-        self.headers = {"X-Api-Key": key} if key and key != "88888888" else {}
         self.metadata_name = ""
         self.metadata_state = ""
         self.metadata = {}
@@ -297,7 +296,7 @@ class Moonraker:
         return cls(self.host, self.port, timeout=timeout)
 
     def request(self, method, path, data=None, timeout=15):
-        headers = dict(self.headers)
+        headers = {}
         body = None
         if data is not None:
             headers["Content-Type"] = "application/json"
@@ -355,8 +354,6 @@ class Moonraker:
         with open(path, "rb") as stream, closing(self.connection(120)) as conn:
             size = os.fstat(stream.fileno()).st_size
             conn.putrequest("POST", "/server/files/upload")
-            for key, value in self.headers.items():
-                conn.putheader(key, value)
             conn.putheader("Content-Type", "multipart/form-data; boundary=" + boundary)
             conn.putheader("Content-Length", str(len(head) + size + len(tail)))
             conn.endheaders()
@@ -502,18 +499,18 @@ def auto_preset_snapshot():
     preset = orca.host.preset_bundle().current_printer_preset()
     if not preset.is_user():
         return None
-    model, host, agent, key, port = (
+    model, host, agent, port = (
         str(preset.config_value(option) or "").strip('"')
-        for option in ("printer_model", "print_host", "printer_agent", "printhost_apikey", "printhost_port")
+        for option in ("printer_model", "print_host", "printer_agent", "printhost_port")
     )
     if not printer_model_id(model) or not host or agent not in ("", "orca", "moonraker"):
         return None
-    return preset.name, model, host, agent, key, port
+    return preset.name, model, host, agent, port
 
 
 def assign_verified_preset(snapshot, still_current):
-    name, model, host, agent, key, port = snapshot
-    client = Moonraker(*probe_endpoint(host, port), key)
+    name, model, host, agent, port = snapshot
+    client = Moonraker(*probe_endpoint(host, port))
     if not has_zmod_macros(client.request("GET", "/printer/objects/list", timeout=4)["objects"]):
         return False
     if not still_current() or auto_preset_snapshot() != snapshot:
@@ -668,7 +665,7 @@ class ZModAgent(pa.PrinterAgentBase):
         self.disconnect_printer()
         with self.lock:
             self.model = model
-            self.client = Moonraker(host, port, secure, params.password)
+            self.client = Moonraker(host, port, secure)
             self.dev_id = params.dev_id or params.host
             self.stop = threading.Event()
             generation, client, stop = self.generation, self.client, self.stop

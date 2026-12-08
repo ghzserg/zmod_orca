@@ -6,7 +6,7 @@
 
 **Experimental release.** A native Python printer agent for OrcaSlicer and Flashforge printers running [Z-Mod](https://github.com/ghzserg/zmod).
 
-The plugin connects directly to your printer over the local network using Moonraker. It uses OrcaSlicer's built-in print dialog and Device tab, without external Python dependencies or a separate interface. Orca Cloud is only used for plugin distribution.
+The plugin connects directly to your printer over the local network using Moonraker. It uses OrcaSlicer's built-in print dialog and Device tab, without external Python dependencies or a separate interface. Orca Cloud is only used for plugin distribution. The agent uses Z-Mod's unauthenticated local Moonraker API and does not read or send printer passwords or API keys. Use it only on a trusted network; do not expose Moonraker to the Internet.
 
 ## Compatibility
 
