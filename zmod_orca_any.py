@@ -37,6 +37,7 @@ OK, FAILED = 0, -1
 # Обычные AMS-треи Orca: биты 0–15; старшие биты используются другими типами AMS.
 MAX_AMS_SLOTS = 16
 CHUNK = 256 * 1024
+PRINT_START_TIMEOUT = 14400  # Как в orca_ff, ожидание только в отдельном потоке.
 CHAMBER_MAX_TEMP = 65  # Штатный предел активного нагрева Creator 5 Pro.
 MODEL_IDS = {
     "Flashforge Adventurer 5M": "Flashforge-Adventurer-5M",
@@ -313,13 +314,16 @@ class Moonraker:
         cls = http.client.HTTPSConnection if self.secure else http.client.HTTPConnection
         return cls(self.host, self.port, timeout=timeout)
 
-    def request(self, method, path, data=None, timeout=15):
+    def request(self, method, path, data=None, timeout=15, connect_timeout=None):
         headers = {}
         body = None
         if data is not None:
             headers["Content-Type"] = "application/json"
             body = json.dumps(data).encode()
-        with closing(self.connection(timeout)) as conn:
+        with closing(self.connection(timeout if connect_timeout is None else connect_timeout)) as conn:
+            if connect_timeout is not None:
+                conn.connect()
+                conn.sock.settimeout(timeout)
             conn.request(method, path, body=body, headers=headers)
             response = conn.getresponse()
             raw = response.read()
@@ -369,7 +373,7 @@ class Moonraker:
         prefix += (f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="{filename}"\r\n'
                    'Content-Type: application/octet-stream\r\n\r\n')
         head, tail = prefix.encode(), f"\r\n--{boundary}--\r\n".encode()
-        with open(path, "rb") as stream, closing(self.connection(120)) as conn:
+        with open(path, "rb") as stream, closing(self.connection(600)) as conn:
             size = os.fstat(stream.fileno()).st_size
             conn.putrequest("POST", "/server/files/upload")
             conn.putheader("Content-Type", "multipart/form-data; boundary=" + boundary)
@@ -563,6 +567,7 @@ class ZModAgent(pa.PrinterAgentBase):
         self.slots = {}
         self.connected = False
         self.refresh_future = None
+        self.pending_starts = {}  # По устройствам, в том числе при переподключении.
 
     def on_load(self):
         self._schedule_preset()
@@ -739,7 +744,14 @@ class ZModAgent(pa.PrinterAgentBase):
     def _poll(self, generation, client, stop):
         while not stop.is_set():
             try:
+                with self.lock:
+                    if generation != self.generation:
+                        return
+                    dev_id = self.dev_id
+                    pending = self.pending_starts.get(dev_id)
                 status = client.status()
+                if pending is not None:
+                    self._confirm_print_start(dev_id, pending, status)
                 stats = status.get("print_stats", {})
                 filename = stats.get("filename", "") if stats.get("state") in ("printing", "paused", "complete") else ""
                 if not self._publish(generation, status, client.print_metadata(filename, stats.get("state", ""))):
@@ -977,6 +989,10 @@ class ZModAgent(pa.PrinterAgentBase):
 
         if not self.operation_lock.acquire(blocking=False):
             return FAILED
+        with self.lock:
+            if dev_id in self.pending_starts or generation != self.generation:
+                self.operation_lock.release()
+                return FAILED
         # Не ждём HTTP в потоке Orca. Не накапливаем конфликтующие команды.
         # Отдельный исполнитель не задерживает чтение состояния и проверку связи.
         command = filament_settings if filament_settings is not None else filament if filament is not None else endpoint or script
@@ -1082,11 +1098,57 @@ class ZModAgent(pa.PrinterAgentBase):
     def unbind(self, dev_id): return OK
     def request_bind_ticket(self): return (OK, "")
 
+    def _confirm_print_start(self, dev_id, pending, status):
+        stats = status.get("print_stats", {})
+        if stats.get("state") not in ("printing", "paused") or stats.get("filename") not in pending:
+            return False
+        with self.lock:
+            if self.pending_starts.get(dev_id) is not pending:
+                return False
+            del self.pending_starts[dev_id]
+        print("[zmod] print start confirmed by status:", stats["filename"])
+        return True
+
+    def _run_print_start(self, client, generation, dev_id, pending, data):
+        error = None
+        try:
+            with self.lock:
+                if self.unloading or generation != self.generation or not self.connected:
+                    raise RuntimeError("Printer disconnected before print start")
+            if client.request("POST", "/printer/print/start", data, timeout=PRINT_START_TIMEOUT,
+                              connect_timeout=10) != "ok":
+                raise RuntimeError("Printer did not confirm print start")
+        except Exception as exc:
+            # При потере ответа печать могла начаться. Проверяем состояние, не повторяем POST.
+            with self.lock:
+                waiting = self.pending_starts.get(dev_id) is pending
+            if waiting:
+                try:
+                    self._confirm_print_start(dev_id, pending, client.status())
+                except Exception:
+                    pass
+            error = str(exc)
+        with self.lock:
+            if self.pending_starts.get(dev_id) is not pending:
+                # Статус уже подтвердил именно это задание; поздний ответ не влияет на новое.
+                return
+            del self.pending_starts[dev_id]
+            notify = not self.unloading and generation == self.generation and self.connected
+        if error is not None:
+            message = f"Z-Mod: print start unconfirmed ({data['filename']}): {error}. Check the printer before retrying."
+            print("[zmod]", message)
+            if notify:
+                try:
+                    ui = orca.host.ui
+                    ui.push_notification(ui.NotificationLevel.WarningNotificationLevel, message)
+                except Exception as exc:
+                    print("[zmod] print start notification:", exc)
+
     def _job(self, params, update_fn, cancel_fn, start):
         with self.lock:
             client, generation, shown = self.client, self.generation, dict(self.slots)
-            model = self.model
-            if not self.connected or client is None:
+            model, dev_id = self.model, self.dev_id
+            if self.unloading or not self.connected or client is None:
                 return FAILED
         progress = queue.SimpleQueue()
         cancelled = threading.Event()
@@ -1109,7 +1171,11 @@ class ZModAgent(pa.PrinterAgentBase):
             if cancelled.is_set():
                 raise RuntimeError("Cancelled")
             if start:
-                current = read_slots(client.status())
+                status = client.status()
+                if (status["print_stats"].get("state") not in ("standby", "complete", "cancelled", "error") or
+                        status.get("idle_timeout", {}).get("state") == "Printing"):
+                    raise RuntimeError("Printer is busy or its state is unknown")
+                current = read_slots(status)
                 if current != shown:
                     raise RuntimeError("Filament slots changed; reopen the print dialog")
                 tools = tools_parameter(mapping, used, current)
@@ -1120,7 +1186,8 @@ class ZModAgent(pa.PrinterAgentBase):
             fresh = client.status()
             if read_slots(fresh) != shown:
                 raise RuntimeError("Filament slots changed during upload")
-            if fresh["print_stats"].get("state") not in ("standby", "complete", "cancelled", "error"):
+            if (fresh["print_stats"].get("state") not in ("standby", "complete", "cancelled", "error") or
+                    fresh.get("idle_timeout", {}).get("state") == "Printing"):
                 raise RuntimeError("Printer is busy or its state is unknown")
             data = {"filename": remote}
             if archive:
@@ -1131,34 +1198,36 @@ class ZModAgent(pa.PrinterAgentBase):
                 if cancelled.is_set() or generation != self.generation:
                     raise RuntimeError("Print cancelled or printer disconnected")
             # Как в orca_ff: применяем выбор после загрузки и проверки состояния.
-            if client.request("POST", "/printer/gcode/script", {"script": script}) != "ok":
+            if client.request("POST", "/printer/gcode/script", {"script": script}, timeout=30) != "ok":
                 raise RuntimeError("Printer did not confirm print options")
+            # Z-Mod распаковывает выбранную плату с сохранением вложенного каталога.
+            pending = {remote}
+            if archive:
+                remote_directory, filename = posixpath.split(remote)
+                stem = filename[:-4]
+                if stem.lower().endswith(".gcode"):
+                    stem = stem[:-6]
+                extracted = stem + ("" if plate == 1 else f"_{plate}") + ".gcode"
+                pending.add(posixpath.join("3mf_print", remote_directory, extracted))
             with self.lock:
-                if cancelled.is_set() or generation != self.generation:
+                if cancelled.is_set() or self.unloading or generation != self.generation or not self.connected:
                     raise RuntimeError("Print cancelled or printer disconnected")
-            # Не повторяем запрос запуска: при таймауте печать могла уже начаться.
-            try:
-                result = client.request("POST", "/printer/print/start", data, timeout=120)
-            except TimeoutError as exc:
-                with self.lock:
-                    if cancelled.is_set() or generation != self.generation:
-                        raise RuntimeError("Print start unconfirmed; check the printer") from exc
+                self.pending_starts[dev_id] = pending
                 try:
-                    stats = client.status()["print_stats"]
+                    threading.Thread(target=self._run_print_start,
+                                     args=(client, generation, dev_id, pending, data),
+                                     name="zmod-print-start", daemon=True).start()
                 except Exception:
-                    raise RuntimeError("Print start unconfirmed; check the printer") from exc
-                with self.lock:
-                    if (cancelled.is_set() or generation != self.generation or
-                            stats.get("state") != "printing" or stats.get("filename") != remote):
-                        raise RuntimeError("Print start unconfirmed; check the printer") from exc
-                print("[zmod] print start confirmed after timeout:", remote)
-                return
-            if result != "ok":
-                raise RuntimeError("Printer did not confirm print start")
+                    del self.pending_starts[dev_id]
+                    raise
+            # Окно отправки больше не ждёт выполнения стартовых макросов.
 
         if not self.operation_lock.acquire(blocking=False):
             return FAILED
         try:
+            with self.lock:
+                if dev_id in self.pending_starts or generation != self.generation:
+                    raise RuntimeError("Printer is busy starting a print or disconnected")
             if update_fn:
                 update_fn(0, 0, "Preparing...")
             future = self.pool.submit(work)
@@ -1173,7 +1242,7 @@ class ZModAgent(pa.PrinterAgentBase):
                     pass
             future.result()
             if update_fn:
-                update_fn(6, 100, "Print started" if start else "File uploaded")
+                update_fn(6, 100, "Print start requested" if start else "File uploaded")
             return OK
         except Exception as exc:
             cancelled.set()
