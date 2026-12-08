@@ -163,8 +163,18 @@ class PrintOptionsTests(unittest.TestCase):
         params = types.SimpleNamespace(filename="job.gcode", plate_index=1,
             ams_mapping="", project_name="job", task_bed_leveling=leveling,
             task_flow_cali=auto_pa)
-        with patch.object(plugin, "print_source", return_value=(False, {0})):
+        done = threading.Event()
+        run = agent._run_print_start
+        def worker(*args):
+            try:
+                run(*args)
+            finally:
+                done.set()
+        with patch.object(agent, "_run_print_start", side_effect=worker), patch.object(
+                plugin, "print_source", return_value=(False, {0})):
             result = agent._job(params, None, None, start)
+            if start and result == plugin.OK:
+                self.assertTrue(done.wait(5))
         return result, calls
 
     def test_print_options_on_and_off(self):
@@ -264,18 +274,23 @@ class UploadTests(unittest.TestCase):
                                   threading.Event(), "Models")
 
     def test_job_directory_and_timeout_without_retry(self):
-        for modern, start, state, filename, expected in (
-                (True, True, "printing", "Тест/Cube.gcode.3mf", plugin.OK),
-                (True, True, "paused", "Тест/Cube.gcode.3mf", plugin.FAILED),
-                (True, True, "printing", "other/Cube.gcode.3mf", plugin.FAILED),
-                (True, True, "standby", "Тест/Cube.gcode.3mf", plugin.FAILED),
-                (True, False, "standby", "", plugin.OK),
-                (False, True, "printing", "Cube.gcode.3mf", plugin.OK)):
+        for modern, start, state, filename, confirmed in (
+                (True, True, "printing", "Тест/Cube.gcode.3mf", True),
+                (True, True, "paused", "3mf_print/Тест/Cube_2.gcode", True),
+                (True, True, "printing", "3mf_print/other/Cube_2.gcode", False),
+                (True, True, "printing", "3mf_print/Тест/Cube.gcode", False),
+                (True, True, "standby", "Тест/Cube.gcode.3mf", False),
+                (True, False, "standby", "", False),
+                (False, True, "printing", "3mf_print/Cube_2.gcode", True)):
             with self.subTest(modern=modern, start=start, state=state, filename=filename):
                 agent = plugin.ZModAgent()
                 self.addCleanup(agent.on_unload)
                 calls, uploads = [], []
                 fresh = {"print_stats": {"state": "standby"}}
+                done = threading.Event()
+                notify = MagicMock()
+                ui = types.SimpleNamespace(push_notification=notify,
+                    NotificationLevel=types.SimpleNamespace(WarningNotificationLevel=1))
 
                 def upload(path, name, plate, progress, cancelled, directory):
                     uploads.append((name, plate, directory))
@@ -284,7 +299,8 @@ class UploadTests(unittest.TestCase):
                 def request(method, path, data, **kwargs):
                     calls.append((path, data))
                     if path == "/printer/print/start":
-                        self.assertEqual(kwargs["timeout"], 120)
+                        self.assertEqual(kwargs["timeout"], plugin.PRINT_START_TIMEOUT)
+                        self.assertEqual(kwargs["connect_timeout"], 10)
                         fresh["print_stats"] = {"state": state, "filename": filename}
                         raise TimeoutError("start timeout")
                     return "ok"
@@ -295,18 +311,85 @@ class UploadTests(unittest.TestCase):
                     plate_index=2, ams_mapping="", ftp_folder="Тест",
                     task_bed_leveling=False, task_flow_cali=False)
                 base = types.SimpleNamespace(supports_upload_directories=lambda: True) if modern else object
-                with patch.object(plugin.pa, "PrinterAgentBase", base), patch.object(
+                run = agent._run_print_start
+                def worker(*args):
+                    try:
+                        run(*args)
+                    finally:
+                        done.set()
+                with patch.object(plugin.orca, "host", types.SimpleNamespace(ui=ui), create=True), patch.object(
+                        agent, "_run_print_start", side_effect=worker), patch.object(
+                        plugin.pa, "PrinterAgentBase", base), patch.object(
                         plugin, "print_source", return_value=(True, {0})):
-                    self.assertEqual(agent._job(params, None, None, start), expected)
+                    self.assertEqual(agent._job(params, None, None, start), plugin.OK)
+                    if start:
+                        self.assertTrue(done.wait(5))
                 directory = "Тест" if modern else ""
                 self.assertEqual(uploads, [("Cube.gcode.3mf", 2, directory)])
                 if start:
                     self.assertEqual(calls[-1], ("/printer/print/start",
                         {"filename": plugin.posixpath.join(directory, "Cube.gcode.3mf"), "plateindex": "2"}))
                     self.assertEqual(len(calls), 2)
+                    self.assertEqual(notify.call_count, int(not confirmed))
+                    self.assertFalse(agent.pending_starts)
                 else:
                     self.assertEqual(calls, [])
+                    notify.assert_not_called()
                 self.assertTrue(agent.supports_upload_directories())
+
+    def test_print_start_does_not_wait_and_status_releases_reservation(self):
+        agent = plugin.ZModAgent()
+        self.addCleanup(agent.on_unload)
+        entered, release, done = threading.Event(), threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+        fresh = {"print_stats": {"state": "standby"}}
+        calls, uploads, updates = [], [], []
+
+        def request(method, path, data, **kwargs):
+            calls.append(path)
+            if path == "/printer/print/start":
+                entered.set()
+                release.wait(5)
+                raise TimeoutError("late response")
+            return "ok"
+
+        def upload(*args):
+            uploads.append(args)
+            return "folder/Cube.gcode.3mf"
+
+        agent.connected, agent.dev_id = True, "printer"
+        agent.client = types.SimpleNamespace(status=lambda: fresh, upload=upload, request=request)
+        params = types.SimpleNamespace(filename="source.3mf", project_name="Cube",
+            plate_index=2, ams_mapping="", task_bed_leveling=False, task_flow_cali=False)
+        run = agent._run_print_start
+        def worker(*args):
+            try:
+                run(*args)
+            finally:
+                done.set()
+        with patch.object(agent, "_run_print_start", side_effect=worker), patch.object(
+                plugin, "print_source", return_value=(True, {0})):
+            self.assertEqual(agent._job(params, lambda *args: updates.append(args), None, True), plugin.OK)
+            self.assertTrue(entered.wait(2))
+            self.assertFalse(done.is_set())
+            self.assertEqual(updates[-1], (6, 100, "Print start requested"))
+            self.assertEqual(agent._job(params, None, None, True), plugin.FAILED)
+            self.assertEqual(agent.command_go_home("printer", False, False, 0, True), plugin.FAILED)
+            pending = agent.pending_starts["printer"]
+            self.assertFalse(agent._confirm_print_start("printer", pending,
+                {"print_stats": {"state": "printing", "filename": "other/Cube.gcode"}}))
+            fresh["print_stats"] = {"state": "printing", "filename": "3mf_print/folder/Cube_2.gcode"}
+            self.assertTrue(agent._confirm_print_start("printer", pending, fresh))
+            self.assertFalse(agent.pending_starts)
+            self.assertEqual(agent._job(params, None, None, True), plugin.FAILED)
+            self.assertEqual(len(uploads), 1)
+            # Поздний ответ старой печати не сбрасывает новую резервацию.
+            next_pending = {"next.gcode"}
+            agent.pending_starts["printer"] = next_pending
+            release.set()
+            self.assertTrue(done.wait(5))
+            self.assertIs(agent.pending_starts["printer"], next_pending)
+            self.assertEqual(calls.count("/printer/print/start"), 1)
 
 
 class MonitorTests(unittest.TestCase):
