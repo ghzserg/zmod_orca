@@ -2,9 +2,7 @@ Native OrcaSlicer integration for Flashforge printers running Z-Mod. Connect, mo
 
 [Русский README](https://github.com/ghzserg/zmod_orca/blob/main/README_ru.md) · [Z-Mod documentation](https://wiki.zmod.link/) · [Report an issue](https://github.com/ghzserg/zmod_orca/issues)
 
-**Experimental release.** A native Python printer agent for OrcaSlicer and Flashforge printers running [Z-Mod](https://github.com/ghzserg/zmod).
-
-The plugin connects directly to your printer over the local network using Moonraker. It uses OrcaSlicer's built-in print dialog and Device tab, without external Python dependencies or a separate interface. Orca Cloud is only used for plugin distribution. The agent uses Z-Mod's unauthenticated local Moonraker API and does not read or send printer passwords or API keys. Use it only on a trusted network; do not expose Moonraker to the Internet.
+The plugin uses OrcaSlicer's native print dialog and Device tab without external dependencies. Orca Cloud is only used for distribution. Local Moonraker access requires no printer passwords or API keys. Use a trusted network; do not expose Moonraker to the Internet.
 
 ## Compatibility
 
@@ -12,7 +10,7 @@ The plugin connects directly to your printer over the local network using Moonra
 - OrcaSlicer 2.5.3 or later with Python printer-agent support.
 - Universal Python script (`_any.py`): Windows, Linux and macOS. Hardware and platform coverage is not yet complete.
 
-This release is experimental. Basic integration has been tested on Creator 5 Pro; other models and newer features still need hardware testing. Verify the selected printer address and filament mapping before starting a print. Stock Flashforge firmware without Z-Mod is not supported.
+Experimental release: basic integration tested on Creator 5 Pro; other models and new features need hardware testing. Check printer IP and filament mapping before printing. Stock firmware is not supported.
 
 ## Features
 
@@ -35,8 +33,6 @@ This release is experimental. Basic integration has been tested on Creator 5 Pro
 
 ![Activated Z-Mod Printer Agent in the Plugins window](https://raw.githubusercontent.com/ghzserg/zmod_orca/main/docs/screenshots/03_plugins_window.jpg)
 
-*Illustration from an earlier local installation; the displayed version and source may differ.*
-
 ### 2. Configure the printer connection
 
 Select the correct Flashforge printer profile and configure the Moonraker connection using its local IP address and port (usually `7125`). Save your user preset. If the connection settings are unavailable, temporarily disable the experimental printer-agent setting described below, configure the connection and save the preset.
@@ -53,7 +49,7 @@ Open **Developer → Experimental Features** and enable **Use printer agents ins
 
 ### 4. Select the Z-Mod printer agent
 
-The plugin attempts to select **Z-Mod (Moonraker)** automatically for supported user presets after verifying the printer's Z-Mod macros. If automatic selection is unavailable, choose **Z-Mod (Moonraker)** as the Printer Agent in the printer preset settings (Expert mode). Save the preset and allow the requested permissions for sliced project files, background threads and the printer's network connection.
+The plugin automatically selects **Z-Mod (Moonraker)** for eligible user presets after checking Z-Mod macros. Otherwise select it manually in the printer preset (Expert mode). Save and grant the requested file, thread and network permissions.
 
 ### 5. Start printing
 
@@ -69,9 +65,9 @@ Open the **Device** tab to see the camera, temperatures, filament slots, print p
 
 *Screenshots show the earlier Orca interface; some controls and measured chamber temperature depend on the OrcaSlicer build.*
 
-Automatic assignment does not modify system presets, unrelated printer models, presets with another explicitly selected agent, or printers that cannot be verified as running Z-Mod. If the printer was offline, reselect the preset after connecting. The global experimental setting must be enabled manually.
+Automatic assignment skips system presets, unrelated models, explicitly selected agents and unverified printers. If offline, reconnect and reselect the preset. Enable the experimental setting manually.
 
-Model IDs are taken from the installed Flashforge profiles (including OPC v2 cache metadata), with a fallback to the explicit model ID or Orca version. The agent supports the old and new profile ID formats.
+Supports old and new Flashforge profile IDs, including OPC v2 metadata.
 
 ## Device and print behavior
 
@@ -79,17 +75,27 @@ Slot count is reported by `zmod_color.color_limit`; configurations exceeding 16 
 
 Bed leveling and Auto PA options update the Z-Mod variables `print_leveling` and `print_autopa` only when starting a print. Upload-only operations do not change these variables. KAMP versus full-bed leveling follows Z-Mod settings.
 
-The camera uses Z-Mod's MJPEG endpoint `/webcam/?action=stream`. For the usual unencrypted Moonraker connection on port 7125, the web interface and camera use HTTP port 80. The controls enforce conservative nozzle (280°C) and bed (110°C) limits. Chamber heating is available on Creator 5 / Pro only when the corresponding heater and `_T_HEATER` macro are present, with a 0–65°C target range.
+Camera: `/webcam/?action=stream`, normally HTTP port 80 for Moonraker on 7125. Temperature limits: nozzle 280°C, bed 110°C, chamber 0–65°C (Creator 5 / Pro with heater and `_T_HEATER`).
 
 Filament operations are asynchronous and allowed only while idle. Conflicting commands are blocked while a filament operation is in progress. Slot refresh reads Moonraker state without moving a tool. On AD5X, selecting a slot does not itself load filament. Auto Refill groups use the printer's native color/type, which can differ from an AFC spool's displayed color.
 
 Print startup is asynchronous via Moonraker with `plateindex` and `tools`. If unconfirmed, check the printer before retrying.
 
-Run **Configure Z-Mod G-code** in Plugins to apply the [documented G-code](https://wiki.zmod.link/Setup/) to the selected user printer profile: start (mesh by bed temperature), end, before layer change, file header, timelapse and 3MF upload. Review and confirm, save the profile, then slice again.
+## Automatic G-code setup
+
+Select a saved user printer preset with its IP configured. The printer running Z-Mod must be reachable.
+
+1. Open **Plugins** and expand **Z-Mod Printer Agent** using the triangle to the left of its name.
+2. Click the green ▶ button to the right of **Configure Z-Mod G-code**.
+3. Review and confirm the changes, save the printer preset and slice the model again.
+
+![Configure Z-Mod G-code](https://raw.githubusercontent.com/ghzserg/zmod_orca/main/docs/screenshots/06_configure_gcode.jpg)
+
+The plugin applies the [documented Z-Mod settings](https://wiki.zmod.link/Setup/): start G-code with bed mesh selection by temperature, end G-code, before-layer-change G-code, file header, timelapse and 3MF upload. Changed fields are replaced after confirmation. Repeat for each printer preset you use.
 
 ## Related OrcaSlicer changes
 
-The following improvements require an OrcaSlicer build containing the corresponding changes; they are not guaranteed in stock 2.5.3:
+These improvements require a build containing the corresponding PRs:
 
 | OrcaSlicer change | Feature |
 | --- | --- |
