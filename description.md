@@ -105,8 +105,6 @@ The following improvements are expected in OrcaSlicer 2.6.0 and are not included
 | [#18248](https://github.com/OrcaSlicer/OrcaSlicer/pull/18248) | Measured chamber temperature and hiding Ext on Creator 5 / Pro and AD5X with IFS |
 | [#18259](https://github.com/OrcaSlicer/OrcaSlicer/pull/18259) | Fix AMS material selection for third-party printer agents, including 0.25 mm nozzles |
 
-Independent of the plugin, OrcaSlicer 2.6.0 exports full first-layer bounds in 3MF metadata for fast KAMP and nozzle cleaning ([#17719](https://github.com/OrcaSlicer/OrcaSlicer/pull/17719)).
-
 Without the relevant changes, OrcaSlicer retains its older behavior. Chamber temperature target control is independent of the current-temperature display fix.
 
 Direct external-spool control, the native storage tab, timelapse, additional fan controls, and standalone hardware calibration are not implemented. Use the Z-Mod web interface or printer UI for those operations. Arbitrary G-code is not forwarded by the agent.
