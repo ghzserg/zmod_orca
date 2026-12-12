@@ -9,7 +9,7 @@
 ## Совместимость
 
 - Flashforge Adventurer 5M / 5M Pro, AD5X, Creator 5 / Creator 5 Pro с Z-Mod.
-- OrcaSlicer 2.5.3 и новее с поддержкой Python-агентов принтеров.
+- Рекомендуется OrcaSlicer 2.6.0 и новее (после выхода релиза). До этого используйте актуальную [Nightly-сборку](https://github.com/OrcaSlicer/OrcaSlicer/releases/tag/nightly-builds). OrcaSlicer 2.5.3 поддерживается с ограничениями.
 - Универсальный Python-скрипт (`_any.py`): Windows, Linux и macOS. Не все модели и платформы проверены.
 
 Базовые возможности проверялись на Creator 5 Pro; остальные модели и новые функции требуют аппаратной проверки. Перед печатью проверьте IP выбранного принтера и сопоставление филаментов. Штатная прошивка Flashforge без Z-Mod не поддерживается.
@@ -107,13 +107,13 @@
 
 ## Связанные изменения OrcaSlicer
 
-Следующие улучшения требуют сборки OrcaSlicer с соответствующими изменениями; в стандартной версии 2.5.3 их наличие не гарантируется.
+Следующие улучшения ожидаются в OrcaSlicer 2.6.0 и отсутствуют в стабильной версии 2.5.3. Одного обновления плагина недостаточно.
 
 | Изменение OrcaSlicer | Возможность |
 | --- | --- |
 | [#18224](https://github.com/OrcaSlicer/OrcaSlicer/pull/18224) | Исправление окна сопоставления филаментов для агентов с одним логическим экструдером |
 | [#18225](https://github.com/OrcaSlicer/OrcaSlicer/pull/18225) | Относительные пути при загрузке, например `Models/PETG/Cube` |
-| [#18247](https://github.com/OrcaSlicer/OrcaSlicer/pull/18247) | Встроенный агент Moonraker: запуск печати через `/printer/print/start` вместо `SDCARD_PRINT_FILE`, таймаут запуска 120 секунд (для Z-Mod Printer Agent не требуется) |
+| [#18247](https://github.com/OrcaSlicer/OrcaSlicer/pull/18247) | Встроенный агент Moonraker: запуск печати через `/printer/print/start` вместо `SDCARD_PRINT_FILE` (для Z-Mod Printer Agent не требуется) |
 | [#18248](https://github.com/OrcaSlicer/OrcaSlicer/pull/18248) | Отображение текущей температуры камеры на Creator 5 / Pro и скрытие внешней катушки (Ext) на Creator 5 / Pro и AD5X с IFS |
 | [#18259](https://github.com/OrcaSlicer/OrcaSlicer/pull/18259) | Исправление списка материалов в настройках катушек AMS для сторонних агентов, включая сопла 0.25 мм |
 

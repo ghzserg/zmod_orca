@@ -7,7 +7,7 @@ The plugin uses OrcaSlicer's native print dialog and Device tab without external
 ## Compatibility
 
 - Flashforge Adventurer 5M and 5M Pro, AD5X, Creator 5 and Creator 5 Pro with Z-Mod.
-- OrcaSlicer 2.5.3 or later with Python printer-agent support.
+- Recommended: OrcaSlicer 2.6.0 or later (once released). Until then, use a current [nightly build](https://github.com/OrcaSlicer/OrcaSlicer/releases/tag/nightly-builds). OrcaSlicer 2.5.3 is supported with limitations.
 - Universal Python script (`_any.py`): Windows, Linux and macOS. Hardware and platform coverage is not yet complete.
 
 Experimental release: basic integration tested on Creator 5 Pro; other models and new features need hardware testing. Check printer IP and filament mapping before printing. Stock firmware is not supported.
@@ -95,13 +95,13 @@ The plugin applies the [documented Z-Mod settings](https://wiki.zmod.link/Setup/
 
 ## Related OrcaSlicer changes
 
-These improvements require a build containing the corresponding PRs:
+The following improvements are expected in OrcaSlicer 2.6.0 and are not included in the stable 2.5.3 release. Updating the plugin alone is not sufficient.
 
 | OrcaSlicer change | Feature |
 | --- | --- |
 | [#18224](https://github.com/OrcaSlicer/OrcaSlicer/pull/18224) | Filament mapping popup fix for single-extruder agents |
 | [#18225](https://github.com/OrcaSlicer/OrcaSlicer/pull/18225) | Relative upload directories such as `Models/PETG/Cube` |
-| [#18247](https://github.com/OrcaSlicer/OrcaSlicer/pull/18247) | Built-in Moonraker Printer Agent: start prints via `/printer/print/start` instead of `SDCARD_PRINT_FILE`, with a 120-second startup timeout (not required by Z-Mod Printer Agent) |
+| [#18247](https://github.com/OrcaSlicer/OrcaSlicer/pull/18247) | Built-in Moonraker Printer Agent: start prints via `/printer/print/start` instead of `SDCARD_PRINT_FILE` (not required by Z-Mod Printer Agent) |
 | [#18248](https://github.com/OrcaSlicer/OrcaSlicer/pull/18248) | Measured chamber temperature and hiding Ext on Creator 5 / Pro and AD5X with IFS |
 | [#18259](https://github.com/OrcaSlicer/OrcaSlicer/pull/18259) | Fix AMS material selection for third-party printer agents, including 0.25 mm nozzles |
 
