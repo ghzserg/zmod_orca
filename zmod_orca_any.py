@@ -608,7 +608,7 @@ class ZModAgent(pa.PrinterAgentBase):
         return True
 
     def get_name(self):
-        return NAME
+        return AGENT_ID
 
     def get_agent_info(self):
         return pa.AgentInfo(AGENT_ID, NAME, VERSION, "Z-Mod LAN printing and filament mapping")
