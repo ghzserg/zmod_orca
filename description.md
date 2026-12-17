@@ -95,7 +95,7 @@ The plugin applies the [documented Z-Mod settings](https://wiki.zmod.link/Setup/
 
 ## Z-Mod Preprocess
 
-In OrcaSlicer 2.5.3+, select **Z-Mod Preprocess** as the last **Slicing Pipeline Plugin** in the process preset. It adds missing `zmod_color_data` and first-line MD5 headers on export/upload, before 3MF packaging. Existing color data is preserved; MD5 covers the final G-code after its first line. If both headers exist, the file is left untouched (MD5 is not revalidated). Polygon outlines are not changed.
+When sending G-code or 3MF through Z-Mod Printer Agent, missing `zmod_color_data` and MD5 headers are added automatically. All 3MF plates are processed and archive MD5 checksums for modified plates are recalculated. Files with both headers are sent unchanged. Original files are preserved. No additional OrcaSlicer configuration is required. Local export without the agent is not processed.
 
 ## Related OrcaSlicer changes
 

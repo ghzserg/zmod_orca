@@ -1554,20 +1554,6 @@ def prepared_zmod_upload(path, archive, cancelled):
             yield target
 
 
-class ZModPreprocess(orca.slicing.SlicingPipelineCapabilityBase):
-    def get_name(self):
-        return "Z-Mod Preprocess"
-
-    def execute(self, ctx):
-        if ctx.step != orca.slicing.Step.psGCodePostProcess:
-            return orca.ExecutionResult.success()
-        try:
-            preprocess_zmod_gcode(ctx.gcode_path)
-            return orca.ExecutionResult.success()
-        except Exception as exc:
-            return orca.ExecutionResult.failure(orca.PluginResult.RecoverableError, str(exc))
-
-
 @orca.plugin
 class ZModPlugin(orca.base):
     def register_capabilities(self):
@@ -1577,4 +1563,3 @@ class ZModPlugin(orca.base):
         orca.request_permissions(fs_read=[os.path.join(root, "orcaslicer_model", "*")], threading=True)
         orca.register_capability(ZModAgent)
         orca.register_capability(ConfigureZModGcode)
-        orca.register_capability(ZModPreprocess)

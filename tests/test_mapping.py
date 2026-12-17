@@ -14,8 +14,6 @@ sys.modules["orca"] = types.SimpleNamespace(
     printer_agent=types.SimpleNamespace(PrinterAgentBase=object,
         CameraStreamMode=types.SimpleNamespace(None_=0, HTTP=1, HTTPS=2)),
     script=types.SimpleNamespace(ScriptPluginCapabilityBase=object),
-    slicing=types.SimpleNamespace(SlicingPipelineCapabilityBase=object,
-        Step=types.SimpleNamespace(psGCodePostProcess=1)),
     base=object, plugin=lambda cls: cls)
 import zmod_orca_any as plugin
 
@@ -100,16 +98,59 @@ class ZModPreprocessTests(unittest.TestCase):
         expected = b"; zmod_color_data = 0|,#112233|\n" + body
         self.assertEqual(self.process(body), (True, self.signed(expected)))
 
-    def test_capability_only_postprocess_step(self):
-        success = MagicMock()
-        capability = plugin.ZModPreprocess()
-        with patch.object(plugin.orca, "ExecutionResult", types.SimpleNamespace(success=success), create=True):
-            with patch.object(plugin, "preprocess_zmod_gcode") as process:
-                capability.execute(types.SimpleNamespace(step=0))
-                process.assert_not_called()
-                capability.execute(types.SimpleNamespace(step=1, gcode_path="test.gcode"))
-                process.assert_called_once_with("test.gcode")
-                self.assertEqual(success.call_count, 2)
+    def test_upload_gcode_preserves_original_and_cleans_temp(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = os.path.join(root, "original.gcode")
+            body = b"; header_block_end\nT0\n"
+            with open(path, "wb") as stream:
+                stream.write(body)
+            with plugin.prepared_zmod_upload(path, False, threading.Event()) as target:
+                self.assertNotEqual(path, target)
+                with open(target, "rb") as stream:
+                    data = stream.read()
+                first, rest = data.split(b"\n", 1)
+                self.assertEqual(first, self.signed(rest).split(b"\n", 1)[0])
+                self.assertIn(b"; zmod_color_data =", rest)
+                with plugin.prepared_zmod_upload(target, False, threading.Event()) as ready:
+                    self.assertEqual(ready, target)
+            self.assertFalse(os.path.exists(target))
+            with open(path, "rb") as stream:
+                self.assertEqual(stream.read(), body)
+
+    def test_upload_archive_all_plates(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = os.path.join(root, "original.3mf")
+            with zipfile.ZipFile(path, "w") as archive:
+                for plate in (1, 2):
+                    archive.writestr(f"Metadata/plate_{plate}.gcode", b"; header_block_end\nT0\n")
+                    archive.writestr(f"Metadata/plate_{plate}.gcode.md5", b"old")
+                archive.writestr("other", b"unchanged")
+            with open(path, "rb") as stream:
+                original = stream.read()
+            with plugin.prepared_zmod_upload(path, True, threading.Event()) as target:
+                self.assertNotEqual(path, target)
+                with zipfile.ZipFile(target) as archive:
+                    self.assertEqual(archive.read("other"), b"unchanged")
+                    for plate in (1, 2):
+                        name = f"Metadata/plate_{plate}.gcode"
+                        data = archive.read(name)
+                        first, rest = data.split(b"\n", 1)
+                        self.assertEqual(first, self.signed(rest).split(b"\n", 1)[0])
+                        self.assertIn(b"; zmod_color_data =", rest)
+                        self.assertEqual(archive.read(name + ".md5"), hashlib.md5(data).hexdigest().upper().encode())
+                with plugin.prepared_zmod_upload(target, True, threading.Event()) as ready:
+                    self.assertEqual(ready, target)
+            self.assertFalse(os.path.exists(target))
+            with open(path, "rb") as stream:
+                self.assertEqual(stream.read(), original)
+
+    def test_upload_cancelled(self):
+        cancelled = threading.Event()
+        cancelled.set()
+        with self.assertRaises(RuntimeError):
+            with plugin.prepared_zmod_upload("unused", False, cancelled):
+                self.fail("Unexpected upload")
+
 
 
 class GcodeSetupTests(unittest.TestCase):
