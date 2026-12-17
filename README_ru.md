@@ -134,3 +134,5 @@
 [Apache License 2.0](LICENSE).
 
 Справочные реализации API: [OrcaSlicer](https://github.com/OrcaSlicer/OrcaSlicer), [Snapmaker U1 Agent](https://github.com/dr-apple/orca-snapmaker-u1-agent) (MIT). Контракт Z-Mod: [Moonraker](https://github.com/ghzserg/zmod_moonraker/blob/main/components/klippy_apis.py) и [Fluidd](https://github.com/ghzserg/fluidd).
+
+Параметр профиля принтера **Использовать 3MF вместо G-code** определяет формат отправки. Если он выключен, агент извлекает и обрабатывает только выбранную пластину и отправляет обычный G-code.

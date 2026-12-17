@@ -15,6 +15,7 @@ sys.modules["orca"] = types.SimpleNamespace(
     printer_agent=types.SimpleNamespace(PrinterAgentBase=object,
         CameraStreamMode=types.SimpleNamespace(None_=0, HTTP=1, HTTPS=2)),
     script=types.SimpleNamespace(ScriptPluginCapabilityBase=object),
+    host=types.SimpleNamespace(preset_bundle=lambda: types.SimpleNamespace(current_printer_preset=lambda: types.SimpleNamespace(config_value=lambda key: "1"))),
     base=object, plugin=lambda cls: cls)
 import zmod_orca_any as plugin
 
@@ -145,6 +146,67 @@ class ZModPreprocessTests(unittest.TestCase):
             self.assertFalse(os.path.exists(target))
             with open(path, "rb") as stream:
                 self.assertEqual(stream.read(), original)
+
+    def test_agent_upload_formats(self):
+        for setting in ("0", "1"):
+            for start in (False, True):
+                with self.subTest(setting=setting, start=start), tempfile.TemporaryDirectory() as root:
+                    path = os.path.join(root, "source.3mf")
+                    with zipfile.ZipFile(path, "w") as archive:
+                        archive.writestr("Metadata/plate_1.gcode", b"; header_block_end\nT0\n; filament used [g] = 1\n")
+                        archive.writestr("Metadata/plate_3.gcode", b"; header_block_end\nT0\n; filament used [g] = 1\n")
+                    agent = plugin.ZModAgent()
+                    self.addCleanup(agent.on_unload)
+                    agent.connected = True
+                    fresh = {"print_stats": {"state": "standby"}}
+                    calls = []
+                    done = threading.Event()
+                    def upload(target, name, plate, *args):
+                        self.assertEqual(zipfile.is_zipfile(target), setting == "1")
+                        self.assertEqual(plate, 3 if setting == "1" else None)
+                        self.assertEqual(name, "Cube.gcode.3mf" if setting == "1" else "Cube.gcode")
+                        if setting == "0":
+                            with open(target, "rb") as stream:
+                                first, body = stream.read().split(b"\n", 1)
+                            self.assertEqual(first, self.signed(body).split(b"\n", 1)[0])
+                        return name
+                    def request(method, endpoint, data, **kwargs):
+                        calls.append((endpoint, data))
+                        return "ok"
+                    agent.client = types.SimpleNamespace(status=lambda: fresh, upload=upload, request=request)
+                    params = types.SimpleNamespace(filename=path, project_name="Cube", plate_index=3,
+                        ams_mapping="", task_bed_leveling=False, task_flow_cali=False)
+                    def worker(client, generation, dev_id, pending, data):
+                        calls.append(("/printer/print/start", data))
+                        done.set()
+                    preset = types.SimpleNamespace(config_value=lambda key: setting)
+                    with patch.object(plugin.orca.host, "preset_bundle", return_value=types.SimpleNamespace(
+                            current_printer_preset=lambda: preset)), patch.object(agent, "_run_print_start", side_effect=worker):
+                        self.assertEqual(agent._job(params, None, None, start), plugin.OK)
+                        if start:
+                            self.assertTrue(done.wait(5))
+                    if start:
+                        expected = {"filename": "Cube.gcode.3mf", "plateindex": "3"} if setting == "1" else {"filename": "Cube.gcode"}
+                        self.assertEqual(calls[-1], ("/printer/print/start", expected))
+                    else:
+                        self.assertEqual(calls, [])
+
+    def test_extract_selected_plate(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = os.path.join(root, "original.3mf")
+            with zipfile.ZipFile(path, "w") as archive:
+                archive.writestr("Metadata/plate_1.gcode", b"; header_block_end\nT0\n")
+                archive.writestr("Metadata/plate_3.gcode", b"; header_block_end\nT2\n")
+            with plugin.prepared_zmod_upload(path, True, threading.Event(), 3) as target:
+                with open(target, "rb") as stream:
+                    data = stream.read()
+                first, body = data.split(b"\n", 1)
+                self.assertEqual(first, self.signed(body).split(b"\n", 1)[0])
+                self.assertIn(b"; zmod_color_data = 2|", body)
+                self.assertNotIn(b"T0", body)
+            self.assertFalse(os.path.exists(target))
+            with zipfile.ZipFile(path) as archive:
+                self.assertEqual(archive.read("Metadata/plate_3.gcode"), b"; header_block_end\nT2\n")
 
     def test_upload_cancelled(self):
         cancelled = threading.Event()
@@ -481,7 +543,7 @@ class UploadTests(unittest.TestCase):
                         run(*args)
                     finally:
                         done.set()
-                with patch.object(plugin.orca, "host", types.SimpleNamespace(ui=ui), create=True), patch.object(
+                with patch.object(plugin.orca, "host", types.SimpleNamespace(ui=ui, preset_bundle=plugin.orca.host.preset_bundle), create=True), patch.object(
                         agent, "_run_print_start", side_effect=worker), patch.object(
                         plugin.pa, "PrinterAgentBase", base), patch.object(
                         plugin, "print_source", return_value=(True, {0})), patch.object(plugin, "prepared_zmod_upload", side_effect=lambda path, *args: nullcontext(path)):

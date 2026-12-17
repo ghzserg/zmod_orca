@@ -122,3 +122,5 @@ Please include your printer model, OrcaSlicer version, Z-Mod version, plugin ver
 [Apache License 2.0](https://github.com/ghzserg/zmod_orca/blob/main/LICENSE).
 
 API references: [OrcaSlicer](https://github.com/OrcaSlicer/OrcaSlicer), [Snapmaker U1 Agent](https://github.com/dr-apple/orca-snapmaker-u1-agent), [Z-Mod Moonraker](https://github.com/ghzserg/zmod_moonraker/blob/main/components/klippy_apis.py) and [Fluidd](https://github.com/ghzserg/fluidd).
+
+The printer profile option **Use 3MF instead of G-code** controls the upload format. When disabled, the agent extracts and preprocesses only the selected plate and uploads plain G-code.

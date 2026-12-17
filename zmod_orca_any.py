@@ -1155,6 +1155,7 @@ class ZModAgent(pa.PrinterAgentBase):
         progress = queue.SimpleQueue()
         cancelled = threading.Event()
         path = params.filename
+        use_3mf = orca.host.preset_bundle().current_printer_preset().config_value("use_3mf") == "1"
         plate = int(params.plate_index or 1)
         mapping = params.ams_mapping
         # До #18225 ftp_folder имел другое назначение; не используем его в старых сборках.
@@ -1181,9 +1182,10 @@ class ZModAgent(pa.PrinterAgentBase):
                 if current != shown:
                     raise RuntimeError("Filament slots changed; reopen the print dialog")
                 tools = tools_parameter(mapping, used, current)
-            with prepared_zmod_upload(path, archive, cancelled) as upload_path:
-                remote = client.upload(upload_path, name + (".gcode.3mf" if archive else ".gcode"),
-                                       plate if archive else None, progress, cancelled, directory)
+            send_archive = archive and use_3mf
+            with prepared_zmod_upload(path, archive, cancelled, plate if archive and not send_archive else None) as upload_path:
+                remote = client.upload(upload_path, name + (".gcode.3mf" if send_archive else ".gcode"),
+                                       plate if send_archive else None, progress, cancelled, directory)
             if not start:
                 return
             fresh = client.status()
@@ -1193,7 +1195,7 @@ class ZModAgent(pa.PrinterAgentBase):
                     fresh.get("idle_timeout", {}).get("state") == "Printing"):
                 raise RuntimeError("Printer is busy or its state is unknown")
             data = {"filename": remote}
-            if archive:
+            if send_archive:
                 data["plateindex"] = str(plate)
             if tools is not None:
                 data["tools"] = tools
@@ -1205,7 +1207,7 @@ class ZModAgent(pa.PrinterAgentBase):
                 raise RuntimeError("Printer did not confirm print options")
             # Z-Mod распаковывает выбранную плату с сохранением вложенного каталога.
             pending = {remote}
-            if archive:
+            if send_archive:
                 remote_directory, filename = posixpath.split(remote)
                 stem = filename[:-4]
                 if stem.lower().endswith(".gcode"):
@@ -1500,7 +1502,7 @@ def copy_preprocess_stream(source, target, cancelled, digest=None):
 
 
 @contextmanager
-def prepared_zmod_upload(path, archive, cancelled):
+def prepared_zmod_upload(path, archive, cancelled, extract_plate=None):
     # Исходный файл Orca не изменяем, временные файлы удаляем и при отмене.
     check_preprocess_cancelled(cancelled)
     if not archive:
@@ -1513,6 +1515,16 @@ def prepared_zmod_upload(path, archive, cancelled):
             target = os.path.join(directory, "job.gcode")
             with open(path, "rb") as source, open(target, "wb") as output:
                 copy_preprocess_stream(source, output, cancelled)
+            preprocess_zmod_gcode(target, cancelled)
+            check_preprocess_cancelled(cancelled)
+            yield target
+        return
+
+    if archive and extract_plate is not None:
+        with tempfile.TemporaryDirectory(prefix="zmod-upload-", dir=os.path.dirname(os.path.abspath(__file__))) as directory:
+            target = os.path.join(directory, "job.gcode")
+            with zipfile.ZipFile(path) as source, source.open(f"Metadata/plate_{extract_plate}.gcode") as stream, open(target, "wb") as output:
+                copy_preprocess_stream(stream, output, cancelled)
             preprocess_zmod_gcode(target, cancelled)
             check_preprocess_cancelled(cancelled)
             yield target
