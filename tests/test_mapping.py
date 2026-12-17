@@ -107,6 +107,7 @@ class ZModPreprocessTests(unittest.TestCase):
                 stream.write(body)
             with plugin.prepared_zmod_upload(path, False, threading.Event()) as target:
                 self.assertNotEqual(path, target)
+                self.assertEqual(os.path.dirname(os.path.dirname(target)), os.path.dirname(os.path.abspath(plugin.__file__)))
                 with open(target, "rb") as stream:
                     data = stream.read()
                 first, rest = data.split(b"\n", 1)

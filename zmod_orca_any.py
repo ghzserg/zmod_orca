@@ -1509,7 +1509,7 @@ def prepared_zmod_upload(path, archive, cancelled):
         if ready:
             yield path
             return
-        with tempfile.TemporaryDirectory() as directory:
+        with tempfile.TemporaryDirectory(prefix="zmod-upload-", dir=os.path.dirname(os.path.abspath(__file__))) as directory:
             target = os.path.join(directory, "job.gcode")
             with open(path, "rb") as source, open(target, "wb") as output:
                 copy_preprocess_stream(source, output, cancelled)
@@ -1529,7 +1529,7 @@ def prepared_zmod_upload(path, archive, cancelled):
         if not changed:
             yield path
             return
-        with tempfile.TemporaryDirectory() as directory:
+        with tempfile.TemporaryDirectory(prefix="zmod-upload-", dir=os.path.dirname(os.path.abspath(__file__))) as directory:
             target = os.path.join(directory, "job.gcode.3mf")
             plate_path = os.path.join(directory, "plate.gcode")
             checksums = {}
