@@ -1,3 +1,4 @@
+from contextlib import nullcontext
 import hashlib
 import io
 import json
@@ -333,7 +334,7 @@ class PrintOptionsTests(unittest.TestCase):
             finally:
                 done.set()
         with patch.object(agent, "_run_print_start", side_effect=worker), patch.object(
-                plugin, "print_source", return_value=(False, {0})):
+                plugin, "print_source", return_value=(False, {0})), patch.object(plugin, "prepared_zmod_upload", side_effect=lambda path, *args: nullcontext(path)):
             result = agent._job(params, None, None, start)
             if start and result == plugin.OK:
                 self.assertTrue(done.wait(5))
@@ -482,7 +483,7 @@ class UploadTests(unittest.TestCase):
                 with patch.object(plugin.orca, "host", types.SimpleNamespace(ui=ui), create=True), patch.object(
                         agent, "_run_print_start", side_effect=worker), patch.object(
                         plugin.pa, "PrinterAgentBase", base), patch.object(
-                        plugin, "print_source", return_value=(True, {0})):
+                        plugin, "print_source", return_value=(True, {0})), patch.object(plugin, "prepared_zmod_upload", side_effect=lambda path, *args: nullcontext(path)):
                     self.assertEqual(agent._job(params, None, None, start), plugin.OK)
                     if start:
                         self.assertTrue(done.wait(5))
@@ -530,7 +531,7 @@ class UploadTests(unittest.TestCase):
             finally:
                 done.set()
         with patch.object(agent, "_run_print_start", side_effect=worker), patch.object(
-                plugin, "print_source", return_value=(True, {0})):
+                plugin, "print_source", return_value=(True, {0})), patch.object(plugin, "prepared_zmod_upload", side_effect=lambda path, *args: nullcontext(path)):
             self.assertEqual(agent._job(params, lambda *args: updates.append(args), None, True), plugin.OK)
             self.assertTrue(entered.wait(2))
             self.assertFalse(done.is_set())

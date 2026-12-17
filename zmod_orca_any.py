@@ -1479,7 +1479,7 @@ def check_preprocess_cancelled(cancelled):
 
 def has_zmod_headers(stream, cancelled):
     first = stream.readline()
-    if not re.fullmatch(rb"; MD5:[0-9a-f]{32}\\r?\\n", first, re.IGNORECASE):
+    if not re.fullmatch(rb"; MD5:[0-9a-f]{32}\r?\n", first, re.IGNORECASE):
         return False
     for line in stream:
         check_preprocess_cancelled(cancelled)
@@ -1520,7 +1520,7 @@ def prepared_zmod_upload(path, archive, cancelled):
 
     with zipfile.ZipFile(path) as source:
         plates = [entry for entry in source.infolist()
-                  if re.fullmatch(r"Metadata/plate_[0-9]+\\.gcode", entry.filename)]
+                  if re.fullmatch(r"Metadata/plate_[0-9]+\.gcode", entry.filename)]
         changed = []
         for entry in plates:
             with source.open(entry) as stream:
