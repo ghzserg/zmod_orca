@@ -1,3 +1,5 @@
+from contextlib import nullcontext
+import hashlib
 import io
 import json
 import os
@@ -22,6 +24,134 @@ def status(count=4):
         {"ID": str(i), "Material": "PLA", "HEX": "112233", "hasFilament": True}
         for i in range(1, count + 1)
     ]}}
+
+
+
+
+class ZModPreprocessTests(unittest.TestCase):
+    def process(self, data):
+        with tempfile.TemporaryDirectory() as root:
+            path = os.path.join(root, "test.gcode")
+            with open(path, "wb") as stream:
+                stream.write(data)
+            changed = plugin.preprocess_zmod_gcode(path)
+            with open(path, "rb") as stream:
+                result = stream.read()
+            self.assertFalse(plugin.preprocess_zmod_gcode(path))
+            with open(path, "rb") as stream:
+                self.assertEqual(stream.read(), result)
+            return changed, result
+
+    def signed(self, body, eol=b"\n"):
+        return b"; MD5:" + hashlib.md5(body).hexdigest().encode("ascii") + eol + body
+
+    def test_both_headers_fast_exit(self):
+        class HeaderOnly(io.BytesIO):
+            def __next__(self):
+                if self.tell() == len(header):
+                    raise AssertionError("Read past header_block_end")
+                return super().__next__()
+
+        header = (b"; MD5:" + b"0" * 32 + b"\n"
+                  b"; zmod_color_data = 0|#ffffff|pla\n; header_block_end\n")
+        with patch.object(plugin, "open", return_value=HeaderOnly(header + b"G1 X1\n"), create=True) as opened:
+            with patch.object(plugin.hashlib, "md5", side_effect=AssertionError("Unexpected MD5")):
+                self.assertFalse(plugin.preprocess_zmod_gcode("test.gcode"))
+            opened.assert_called_once_with("test.gcode", "rb")
+
+    def test_missing_both_legacy_format_and_untouched_body(self):
+        marker = b"; header_block_end\n"
+        tail = (b"T2\nT0 ; comment\nT2\n"
+                b"EXCLUDE_OBJECT_DEFINE NAME=one POLYGON=[[0,0],[1,1],[2,2],[3,3],[4,4]]\n"
+                b"; filament_colour = #AABBCC;;#001122\n"
+                b"; filament_type = PLA;;PETG\n; raw \xff")
+        body = b"; header_block_start\n" + marker + tail
+        expected = (b"; header_block_start\n; zmod_color_data = 2,0|#aabbcc,,#001122|pla,,petg\n"
+                    + marker + tail)
+        changed, result = self.process(body)
+        self.assertTrue(changed)
+        self.assertEqual(result, self.signed(expected))
+
+    def test_existing_color_only_streamed_md5(self):
+        body = b"; zmod_color_data = 0|#ABCDEF|PLA\r\n; header_block_end\r\n" + b"G1 X1\r\n" * 100
+        with patch.object(plugin, "CHUNK", 13):
+            changed, result = self.process(body)
+        self.assertTrue(changed)
+        self.assertEqual(result, self.signed(body, b"\r\n"))
+
+    def test_existing_md5_only_recalculated(self):
+        body = b"; header_block_end\r\nT3\r\n; filament_type = PLA\r\nG1 X1"
+        expected = b"; zmod_color_data = 3|,,,|pla,,,\r\n" + body
+        changed, result = self.process(self.signed(body, b"\r\n"))
+        self.assertTrue(changed)
+        self.assertEqual(result, self.signed(expected, b"\r\n"))
+
+    def test_both_no_marker_preserve_even_stale_md5(self):
+        data = b"; MD5:" + b"0" * 32 + b"\nG1 X1\n; zmod_color_data = 0||\n"
+        self.assertEqual(self.process(data), (False, data))
+
+    def test_no_marker_existing_color_in_footer(self):
+        body = b"G1 X1\n; zmod_color_data = 5|custom|custom"
+        self.assertEqual(self.process(body), (True, self.signed(body)))
+
+    def test_no_marker_default_tool(self):
+        body = b"G1 X1\n; filament_colour = ;#112233\n"
+        expected = b"; zmod_color_data = 0|,#112233|\n" + body
+        self.assertEqual(self.process(body), (True, self.signed(expected)))
+
+    def test_upload_gcode_preserves_original_and_cleans_temp(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = os.path.join(root, "original.gcode")
+            body = b"; header_block_end\nT0\n"
+            with open(path, "wb") as stream:
+                stream.write(body)
+            with plugin.prepared_zmod_upload(path, False, threading.Event()) as target:
+                self.assertNotEqual(path, target)
+                self.assertEqual(os.path.dirname(os.path.dirname(target)), os.path.dirname(os.path.abspath(plugin.__file__)))
+                with open(target, "rb") as stream:
+                    data = stream.read()
+                first, rest = data.split(b"\n", 1)
+                self.assertEqual(first, self.signed(rest).split(b"\n", 1)[0])
+                self.assertIn(b"; zmod_color_data =", rest)
+                with plugin.prepared_zmod_upload(target, False, threading.Event()) as ready:
+                    self.assertEqual(ready, target)
+            self.assertFalse(os.path.exists(target))
+            with open(path, "rb") as stream:
+                self.assertEqual(stream.read(), body)
+
+    def test_upload_archive_all_plates(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = os.path.join(root, "original.3mf")
+            with zipfile.ZipFile(path, "w") as archive:
+                for plate in (1, 2):
+                    archive.writestr(f"Metadata/plate_{plate}.gcode", b"; header_block_end\nT0\n")
+                    archive.writestr(f"Metadata/plate_{plate}.gcode.md5", b"old")
+                archive.writestr("other", b"unchanged")
+            with open(path, "rb") as stream:
+                original = stream.read()
+            with plugin.prepared_zmod_upload(path, True, threading.Event()) as target:
+                self.assertNotEqual(path, target)
+                with zipfile.ZipFile(target) as archive:
+                    self.assertEqual(archive.read("other"), b"unchanged")
+                    for plate in (1, 2):
+                        name = f"Metadata/plate_{plate}.gcode"
+                        data = archive.read(name)
+                        first, rest = data.split(b"\n", 1)
+                        self.assertEqual(first, self.signed(rest).split(b"\n", 1)[0])
+                        self.assertIn(b"; zmod_color_data =", rest)
+                        self.assertEqual(archive.read(name + ".md5"), hashlib.md5(data).hexdigest().upper().encode())
+                with plugin.prepared_zmod_upload(target, True, threading.Event()) as ready:
+                    self.assertEqual(ready, target)
+            self.assertFalse(os.path.exists(target))
+            with open(path, "rb") as stream:
+                self.assertEqual(stream.read(), original)
+
+    def test_upload_cancelled(self):
+        cancelled = threading.Event()
+        cancelled.set()
+        with self.assertRaises(RuntimeError):
+            with plugin.prepared_zmod_upload("unused", False, cancelled):
+                self.fail("Unexpected upload")
 
 
 
@@ -205,7 +335,7 @@ class PrintOptionsTests(unittest.TestCase):
             finally:
                 done.set()
         with patch.object(agent, "_run_print_start", side_effect=worker), patch.object(
-                plugin, "print_source", return_value=(False, {0})):
+                plugin, "print_source", return_value=(False, {0})), patch.object(plugin, "prepared_zmod_upload", side_effect=lambda path, *args: nullcontext(path)):
             result = agent._job(params, None, None, start)
             if start and result == plugin.OK:
                 self.assertTrue(done.wait(5))
@@ -354,7 +484,7 @@ class UploadTests(unittest.TestCase):
                 with patch.object(plugin.orca, "host", types.SimpleNamespace(ui=ui), create=True), patch.object(
                         agent, "_run_print_start", side_effect=worker), patch.object(
                         plugin.pa, "PrinterAgentBase", base), patch.object(
-                        plugin, "print_source", return_value=(True, {0})):
+                        plugin, "print_source", return_value=(True, {0})), patch.object(plugin, "prepared_zmod_upload", side_effect=lambda path, *args: nullcontext(path)):
                     self.assertEqual(agent._job(params, None, None, start), plugin.OK)
                     if start:
                         self.assertTrue(done.wait(5))
@@ -402,7 +532,7 @@ class UploadTests(unittest.TestCase):
             finally:
                 done.set()
         with patch.object(agent, "_run_print_start", side_effect=worker), patch.object(
-                plugin, "print_source", return_value=(True, {0})):
+                plugin, "print_source", return_value=(True, {0})), patch.object(plugin, "prepared_zmod_upload", side_effect=lambda path, *args: nullcontext(path)):
             self.assertEqual(agent._job(params, lambda *args: updates.append(args), None, True), plugin.OK)
             self.assertTrue(entered.wait(2))
             self.assertFalse(done.is_set())

@@ -10,7 +10,9 @@
 # ///
 """Printer Agent для Z-Mod, без собственного интерфейса и сторонних библиотек."""
 import concurrent.futures
-from contextlib import closing
+from contextlib import closing, contextmanager
+import copy
+import hashlib
 import http.client
 import json
 import math
@@ -1179,8 +1181,9 @@ class ZModAgent(pa.PrinterAgentBase):
                 if current != shown:
                     raise RuntimeError("Filament slots changed; reopen the print dialog")
                 tools = tools_parameter(mapping, used, current)
-            remote = client.upload(path, name + (".gcode.3mf" if archive else ".gcode"),
-                                   plate if archive else None, progress, cancelled, directory)
+            with prepared_zmod_upload(path, archive, cancelled) as upload_path:
+                remote = client.upload(upload_path, name + (".gcode.3mf" if archive else ".gcode"),
+                                       plate if archive else None, progress, cancelled, directory)
             if not start:
                 return
             fresh = client.status()
@@ -1377,6 +1380,178 @@ class ConfigureZModGcode(orca.script.ScriptPluginCapabilityBase):
             return orca.ExecutionResult.success("Z-Mod G-code updated. Save the printer profile and slice again.")
         except Exception as exc:
             return orca.ExecutionResult.failure(orca.PluginResult.RecoverableError, str(exc))
+
+
+
+# Формат заголовков совместим с ghzserg/zmod_preprocess.
+def insert_gcode_bytes(stream, offset, data, cancelled=None):
+    # Сдвигаем хвост с конца, не загружая G-code целиком в память.
+    end = stream.seek(0, os.SEEK_END)
+    while end > offset:
+        check_preprocess_cancelled(cancelled)
+        start = max(offset, end - CHUNK)
+        stream.seek(start)
+        block = stream.read(end - start)
+        stream.seek(start + len(data))
+        stream.write(block)
+        end = start
+    stream.seek(offset)
+    stream.write(data)
+
+
+def preprocess_zmod_gcode(path, cancelled=None):
+    with open(path, "rb") as stream:
+        first = stream.readline()
+        if not first:
+            raise ValueError("Empty G-code file")
+        md5_header = re.fullmatch(rb"; MD5:[0-9a-f]{32}\r?\n", first, re.IGNORECASE)
+        body_start = len(first) if md5_header else 0
+        eol = b"\r\n" if first.endswith(b"\r\n") else b"\n"
+        stream.seek(body_start)
+        color_exists = False
+        header_end = None
+        offset = body_start
+        # Обычно читаем только заголовок; без маркера ищем до EOF.
+        for line in stream:
+            check_preprocess_cancelled(cancelled)
+            normalized = line.strip().lower()
+            if normalized.startswith(b"; header_block_end"):
+                header_end = offset
+                break
+            if normalized.startswith(b"; zmod_color_data ="):
+                color_exists = True
+            offset += len(line)
+        if md5_header and color_exists:
+            return False
+
+        color_line = b""
+        if not color_exists:
+            # Инструменты находятся в командах, а параметры филаментов часто в конце файла.
+            tools = {}
+            colors, types = [], []
+            stream.seek(body_start)
+            for raw in stream:
+                check_preprocess_cancelled(cancelled)
+                line = raw.strip()
+                if line[:1].lower() == b"t":
+                    command = line.split(b";", 1)[0].split(b" ", 1)[0].strip()
+                    if re.fullmatch(rb"[+-]?[0-9]+", command[1:]):
+                        tools[int(command[1:])] = None
+                elif line.startswith(b";"):
+                    key, _, value = line.partition(b"=")
+                    key = key.strip().lower()
+                    if key in (b"; filament_colour", b"; filament_type"):
+                        value = value.strip().decode("utf-8", "surrogateescape").casefold()
+                        entries = value.split(";") if value else []
+                        if key == b"; filament_colour":
+                            colors = entries
+                        else:
+                            types = entries
+            if not tools:
+                tools[0] = None
+            count = max(tools) + 1
+            colors += [""] * max(0, count - len(colors))
+            types += [""] * max(0, count - len(types))
+            data = ",".join(map(str, tools)) + "|" + ",".join(colors) + "|" + ",".join(types)
+            color_line = b"; zmod_color_data = " + data.encode("utf-8", "surrogateescape") + eol
+
+    with open(path, "r+b") as stream:
+        if color_line:
+            insert_gcode_bytes(stream, header_end if header_end is not None else body_start, color_line, cancelled)
+        if not md5_header:
+            insert_gcode_bytes(stream, 0, b"; MD5:" + b"0" * 32 + eol, cancelled)
+        # MD5 включает все байты после первой строки, уже с новым цветовым заголовком.
+        stream.seek(0)
+        stream.readline()
+        digest = hashlib.md5(usedforsecurity=False)
+        while block := stream.read(CHUNK):
+            check_preprocess_cancelled(cancelled)
+            digest.update(block)
+        stream.seek(len(b"; MD5:"))
+        stream.write(digest.hexdigest().encode("ascii"))
+    return True
+
+
+def check_preprocess_cancelled(cancelled):
+    if cancelled is not None and cancelled.is_set():
+        raise RuntimeError("Cancelled")
+
+
+def has_zmod_headers(stream, cancelled):
+    first = stream.readline()
+    if not re.fullmatch(rb"; MD5:[0-9a-f]{32}\r?\n", first, re.IGNORECASE):
+        return False
+    for line in stream:
+        check_preprocess_cancelled(cancelled)
+        normalized = line.strip().lower()
+        if normalized.startswith(b"; header_block_end"):
+            return False
+        if normalized.startswith(b"; zmod_color_data ="):
+            return True
+    return False
+
+
+def copy_preprocess_stream(source, target, cancelled, digest=None):
+    while block := source.read(CHUNK):
+        check_preprocess_cancelled(cancelled)
+        target.write(block)
+        if digest is not None:
+            digest.update(block)
+
+
+@contextmanager
+def prepared_zmod_upload(path, archive, cancelled):
+    # Исходный файл Orca не изменяем, временные файлы удаляем и при отмене.
+    check_preprocess_cancelled(cancelled)
+    if not archive:
+        with open(path, "rb") as source:
+            ready = has_zmod_headers(source, cancelled)
+        if ready:
+            yield path
+            return
+        with tempfile.TemporaryDirectory(prefix="zmod-upload-", dir=os.path.dirname(os.path.abspath(__file__))) as directory:
+            target = os.path.join(directory, "job.gcode")
+            with open(path, "rb") as source, open(target, "wb") as output:
+                copy_preprocess_stream(source, output, cancelled)
+            preprocess_zmod_gcode(target, cancelled)
+            check_preprocess_cancelled(cancelled)
+            yield target
+        return
+
+    with zipfile.ZipFile(path) as source:
+        plates = [entry for entry in source.infolist()
+                  if re.fullmatch(r"Metadata/plate_[0-9]+\.gcode", entry.filename)]
+        changed = []
+        for entry in plates:
+            with source.open(entry) as stream:
+                if not has_zmod_headers(stream, cancelled):
+                    changed.append(entry.filename)
+        if not changed:
+            yield path
+            return
+        with tempfile.TemporaryDirectory(prefix="zmod-upload-", dir=os.path.dirname(os.path.abspath(__file__))) as directory:
+            target = os.path.join(directory, "job.gcode.3mf")
+            plate_path = os.path.join(directory, "plate.gcode")
+            checksums = {}
+            with zipfile.ZipFile(target, "w", allowZip64=True) as output:
+                output.comment = source.comment
+                for entry in source.infolist():
+                    check_preprocess_cancelled(cancelled)
+                    if entry.filename in changed:
+                        with source.open(entry) as stream, open(plate_path, "wb") as temp:
+                            copy_preprocess_stream(stream, temp, cancelled)
+                        preprocess_zmod_gcode(plate_path, cancelled)
+                        digest = hashlib.md5(usedforsecurity=False)
+                        with open(plate_path, "rb") as temp, output.open(copy.copy(entry), "w", force_zip64=True) as dest:
+                            copy_preprocess_stream(temp, dest, cancelled, digest)
+                        checksums[entry.filename + ".md5"] = digest.hexdigest().upper().encode("ascii")
+                    elif entry.filename not in {name + ".md5" for name in changed}:
+                        with source.open(entry) as stream, output.open(copy.copy(entry), "w", force_zip64=True) as dest:
+                            copy_preprocess_stream(stream, dest, cancelled)
+                for name, digest in checksums.items():
+                    output.writestr(name, digest)
+            check_preprocess_cancelled(cancelled)
+            yield target
 
 
 @orca.plugin

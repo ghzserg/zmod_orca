@@ -93,6 +93,10 @@ Select a saved user printer preset with its IP configured. The printer running Z
 
 The plugin applies the [documented Z-Mod settings](https://wiki.zmod.link/Setup/): start G-code with bed mesh selection by temperature, end G-code, before-layer-change G-code, file header, timelapse and 3MF upload. Changed fields are replaced after confirmation. Repeat for each printer preset you use.
 
+## Z-Mod Preprocess
+
+When sending G-code or 3MF through Z-Mod Printer Agent, missing `zmod_color_data` and MD5 headers are added automatically. All 3MF plates are processed and archive MD5 checksums for modified plates are recalculated. Files with both headers are sent unchanged. Original files are preserved. No additional OrcaSlicer configuration is required. Local export without the agent is not processed.
+
 ## Related OrcaSlicer changes
 
 The following improvements are expected in OrcaSlicer 2.6.0 and are not included in the stable 2.5.3 release. Updating the plugin alone is not sufficient.
