@@ -93,6 +93,10 @@ Select a saved user printer preset with its IP configured. The printer running Z
 
 The plugin applies the [documented Z-Mod settings](https://wiki.zmod.link/Setup/): start G-code with bed mesh selection by temperature, end G-code, before-layer-change G-code, file header, timelapse and 3MF upload. Changed fields are replaced after confirmation. Repeat for each printer preset you use.
 
+## Z-Mod Preprocess
+
+In OrcaSlicer 2.5.3+, select **Z-Mod Preprocess** as the last **Slicing Pipeline Plugin** in the process preset. It adds missing `zmod_color_data` and first-line MD5 headers on export/upload, before 3MF packaging. Existing color data is preserved; MD5 covers the final G-code after its first line. If both headers exist, the file is left untouched (MD5 is not revalidated). Polygon outlines are not changed.
+
 ## Related OrcaSlicer changes
 
 The following improvements are expected in OrcaSlicer 2.6.0 and are not included in the stable 2.5.3 release. Updating the plugin alone is not sufficient.

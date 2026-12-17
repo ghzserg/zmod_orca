@@ -11,6 +11,7 @@
 """Printer Agent для Z-Mod, без собственного интерфейса и сторонних библиотек."""
 import concurrent.futures
 from contextlib import closing
+import hashlib
 import http.client
 import json
 import math
@@ -1379,6 +1380,106 @@ class ConfigureZModGcode(orca.script.ScriptPluginCapabilityBase):
             return orca.ExecutionResult.failure(orca.PluginResult.RecoverableError, str(exc))
 
 
+
+# Формат заголовков совместим с ghzserg/zmod_preprocess.
+def insert_gcode_bytes(stream, offset, data):
+    # Сдвигаем хвост с конца, не загружая G-code целиком в память.
+    end = stream.seek(0, os.SEEK_END)
+    while end > offset:
+        start = max(offset, end - CHUNK)
+        stream.seek(start)
+        block = stream.read(end - start)
+        stream.seek(start + len(data))
+        stream.write(block)
+        end = start
+    stream.seek(offset)
+    stream.write(data)
+
+
+def preprocess_zmod_gcode(path):
+    with open(path, "rb") as stream:
+        first = stream.readline()
+        if not first:
+            raise ValueError("Empty G-code file")
+        md5_header = re.fullmatch(rb"; MD5:[0-9a-f]{32}\r?\n", first, re.IGNORECASE)
+        body_start = len(first) if md5_header else 0
+        eol = b"\r\n" if first.endswith(b"\r\n") else b"\n"
+        stream.seek(body_start)
+        color_exists = False
+        header_end = None
+        offset = body_start
+        # Обычно читаем только заголовок; без маркера ищем до EOF.
+        for line in stream:
+            normalized = line.strip().lower()
+            if normalized.startswith(b"; header_block_end"):
+                header_end = offset
+                break
+            if normalized.startswith(b"; zmod_color_data ="):
+                color_exists = True
+            offset += len(line)
+        if md5_header and color_exists:
+            return False
+
+        color_line = b""
+        if not color_exists:
+            # Инструменты находятся в командах, а параметры филаментов часто в конце файла.
+            tools = {}
+            colors, types = [], []
+            stream.seek(body_start)
+            for raw in stream:
+                line = raw.strip()
+                if line[:1].lower() == b"t":
+                    command = line.split(b";", 1)[0].split(b" ", 1)[0].strip()
+                    if re.fullmatch(rb"[+-]?[0-9]+", command[1:]):
+                        tools[int(command[1:])] = None
+                elif line.startswith(b";"):
+                    key, _, value = line.partition(b"=")
+                    key = key.strip().lower()
+                    if key in (b"; filament_colour", b"; filament_type"):
+                        value = value.strip().decode("utf-8", "surrogateescape").casefold()
+                        entries = value.split(";") if value else []
+                        if key == b"; filament_colour":
+                            colors = entries
+                        else:
+                            types = entries
+            if not tools:
+                tools[0] = None
+            count = max(tools) + 1
+            colors += [""] * max(0, count - len(colors))
+            types += [""] * max(0, count - len(types))
+            data = ",".join(map(str, tools)) + "|" + ",".join(colors) + "|" + ",".join(types)
+            color_line = b"; zmod_color_data = " + data.encode("utf-8", "surrogateescape") + eol
+
+    with open(path, "r+b") as stream:
+        if color_line:
+            insert_gcode_bytes(stream, header_end if header_end is not None else body_start, color_line)
+        if not md5_header:
+            insert_gcode_bytes(stream, 0, b"; MD5:" + b"0" * 32 + eol)
+        # MD5 включает все байты после первой строки, уже с новым цветовым заголовком.
+        stream.seek(0)
+        stream.readline()
+        digest = hashlib.md5(usedforsecurity=False)
+        while block := stream.read(CHUNK):
+            digest.update(block)
+        stream.seek(len(b"; MD5:"))
+        stream.write(digest.hexdigest().encode("ascii"))
+    return True
+
+
+class ZModPreprocess(orca.slicing.SlicingPipelineCapabilityBase):
+    def get_name(self):
+        return "Z-Mod Preprocess"
+
+    def execute(self, ctx):
+        if ctx.step != orca.slicing.Step.psGCodePostProcess:
+            return orca.ExecutionResult.success()
+        try:
+            preprocess_zmod_gcode(ctx.gcode_path)
+            return orca.ExecutionResult.success()
+        except Exception as exc:
+            return orca.ExecutionResult.failure(orca.PluginResult.RecoverableError, str(exc))
+
+
 @orca.plugin
 class ZModPlugin(orca.base):
     def register_capabilities(self):
@@ -1388,3 +1489,4 @@ class ZModPlugin(orca.base):
         orca.request_permissions(fs_read=[os.path.join(root, "orcaslicer_model", "*")], threading=True)
         orca.register_capability(ZModAgent)
         orca.register_capability(ConfigureZModGcode)
+        orca.register_capability(ZModPreprocess)

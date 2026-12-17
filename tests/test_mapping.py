@@ -1,3 +1,4 @@
+import hashlib
 import io
 import json
 import os
@@ -13,6 +14,8 @@ sys.modules["orca"] = types.SimpleNamespace(
     printer_agent=types.SimpleNamespace(PrinterAgentBase=object,
         CameraStreamMode=types.SimpleNamespace(None_=0, HTTP=1, HTTPS=2)),
     script=types.SimpleNamespace(ScriptPluginCapabilityBase=object),
+    slicing=types.SimpleNamespace(SlicingPipelineCapabilityBase=object,
+        Step=types.SimpleNamespace(psGCodePostProcess=1)),
     base=object, plugin=lambda cls: cls)
 import zmod_orca_any as plugin
 
@@ -23,6 +26,90 @@ def status(count=4):
         for i in range(1, count + 1)
     ]}}
 
+
+
+
+class ZModPreprocessTests(unittest.TestCase):
+    def process(self, data):
+        with tempfile.TemporaryDirectory() as root:
+            path = os.path.join(root, "test.gcode")
+            with open(path, "wb") as stream:
+                stream.write(data)
+            changed = plugin.preprocess_zmod_gcode(path)
+            with open(path, "rb") as stream:
+                result = stream.read()
+            self.assertFalse(plugin.preprocess_zmod_gcode(path))
+            with open(path, "rb") as stream:
+                self.assertEqual(stream.read(), result)
+            return changed, result
+
+    def signed(self, body, eol=b"\n"):
+        return b"; MD5:" + hashlib.md5(body).hexdigest().encode("ascii") + eol + body
+
+    def test_both_headers_fast_exit(self):
+        class HeaderOnly(io.BytesIO):
+            def __next__(self):
+                if self.tell() == len(header):
+                    raise AssertionError("Read past header_block_end")
+                return super().__next__()
+
+        header = (b"; MD5:" + b"0" * 32 + b"\n"
+                  b"; zmod_color_data = 0|#ffffff|pla\n; header_block_end\n")
+        with patch.object(plugin, "open", return_value=HeaderOnly(header + b"G1 X1\n"), create=True) as opened:
+            with patch.object(plugin.hashlib, "md5", side_effect=AssertionError("Unexpected MD5")):
+                self.assertFalse(plugin.preprocess_zmod_gcode("test.gcode"))
+            opened.assert_called_once_with("test.gcode", "rb")
+
+    def test_missing_both_legacy_format_and_untouched_body(self):
+        marker = b"; header_block_end\n"
+        tail = (b"T2\nT0 ; comment\nT2\n"
+                b"EXCLUDE_OBJECT_DEFINE NAME=one POLYGON=[[0,0],[1,1],[2,2],[3,3],[4,4]]\n"
+                b"; filament_colour = #AABBCC;;#001122\n"
+                b"; filament_type = PLA;;PETG\n; raw \xff")
+        body = b"; header_block_start\n" + marker + tail
+        expected = (b"; header_block_start\n; zmod_color_data = 2,0|#aabbcc,,#001122|pla,,petg\n"
+                    + marker + tail)
+        changed, result = self.process(body)
+        self.assertTrue(changed)
+        self.assertEqual(result, self.signed(expected))
+
+    def test_existing_color_only_streamed_md5(self):
+        body = b"; zmod_color_data = 0|#ABCDEF|PLA\r\n; header_block_end\r\n" + b"G1 X1\r\n" * 100
+        with patch.object(plugin, "CHUNK", 13):
+            changed, result = self.process(body)
+        self.assertTrue(changed)
+        self.assertEqual(result, self.signed(body, b"\r\n"))
+
+    def test_existing_md5_only_recalculated(self):
+        body = b"; header_block_end\r\nT3\r\n; filament_type = PLA\r\nG1 X1"
+        expected = b"; zmod_color_data = 3|,,,|pla,,,\r\n" + body
+        changed, result = self.process(self.signed(body, b"\r\n"))
+        self.assertTrue(changed)
+        self.assertEqual(result, self.signed(expected, b"\r\n"))
+
+    def test_both_no_marker_preserve_even_stale_md5(self):
+        data = b"; MD5:" + b"0" * 32 + b"\nG1 X1\n; zmod_color_data = 0||\n"
+        self.assertEqual(self.process(data), (False, data))
+
+    def test_no_marker_existing_color_in_footer(self):
+        body = b"G1 X1\n; zmod_color_data = 5|custom|custom"
+        self.assertEqual(self.process(body), (True, self.signed(body)))
+
+    def test_no_marker_default_tool(self):
+        body = b"G1 X1\n; filament_colour = ;#112233\n"
+        expected = b"; zmod_color_data = 0|,#112233|\n" + body
+        self.assertEqual(self.process(body), (True, self.signed(expected)))
+
+    def test_capability_only_postprocess_step(self):
+        success = MagicMock()
+        capability = plugin.ZModPreprocess()
+        with patch.object(plugin.orca, "ExecutionResult", types.SimpleNamespace(success=success), create=True):
+            with patch.object(plugin, "preprocess_zmod_gcode") as process:
+                capability.execute(types.SimpleNamespace(step=0))
+                process.assert_not_called()
+                capability.execute(types.SimpleNamespace(step=1, gcode_path="test.gcode"))
+                process.assert_called_once_with("test.gcode")
+                self.assertEqual(success.call_count, 2)
 
 
 class GcodeSetupTests(unittest.TestCase):
