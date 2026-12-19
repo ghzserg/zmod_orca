@@ -1146,14 +1146,17 @@ class PresetTests(unittest.TestCase):
     def test_cache_only_profiles_override_orca_version(self):
         name = "Flashforge Creator 5 Pro"
         for header_size in (20, 24):
-            for stamp, ids in ((b"02.04.00.14", plugin.MODEL_IDS),
-                               (b"02.04.00.15", plugin.MODEL_IDS_26)):
+            for stamp, ids in ((b"2.4.0.17", plugin.MODEL_IDS),
+                               (b"2.4.0.17", plugin.MODEL_IDS_26)):
                 with self.subTest(header_size=header_size, stamp=stamp), tempfile.TemporaryDirectory() as root:
                     directory = os.path.join(root, "Flashforge", "machine")
                     os.makedirs(directory)
                     body = (b"\x02\x00\x00\x00" + (10).to_bytes(8, "little") + b"Flashforge"
                             + len(stamp).to_bytes(8, "little") + stamp)
                     with open(os.path.join(root, "Flashforge.opc"), "wb") as stream:
+                        fields = (name, name, ids[name])
+                        body += b"".join(len(value.encode()).to_bytes(8, "little") + value.encode()
+                                         for value in fields)
                         stream.write(b"ZCRO\x02\x00\x00\x00" + bytes(header_size - 8) + body)
                     preset = types.SimpleNamespace(is_system=True, file=os.path.join(directory, name + " nozzle.json"),
                                                    config_value=lambda key: name)
