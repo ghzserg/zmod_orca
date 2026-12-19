@@ -98,23 +98,18 @@ def installed_model_id(model, version):
             except (OSError, ValueError, TypeError, AttributeError):
                 pass
             # В сборках с бинарными профилями JSON может отсутствовать.
-            # Формат OPC v2: заголовок 24 (или 20) байт, версия формата,
-            # строки vendor/version с 64-битным размером. Читаем только штамп.
+            # OPC v2 хранит строки с 64-битной длиной: имя, имя модели, ID.
+            # Версия профилей не определяет формат ID.
             try:
                 with open(os.path.join(os.path.dirname(vendor), "Flashforge.opc"), "rb") as stream:
-                    head = stream.read(128)
-                if head[:8] == b"ZCRO\x02\x00\x00\x00":
-                    for offset in (24, 20):
-                        prefix = b"\x02\x00\x00\x00\x0a\x00\x00\x00\x00\x00\x00\x00Flashforge"
-                        if not head[offset:].startswith(prefix):
-                            continue
-                        start = offset + len(prefix)
-                        length = int.from_bytes(head[start:start + 8], "little")
-                        stamp = head[start + 8:start + 8 + length]
-                        if len(stamp) == length and re.fullmatch(rb"\d{1,3}(?:\.\d{1,3}){3}", stamp):
-                            # #18146: Flashforge 02.04.00.14 -> 02.04.00.15.
-                            ids = MODEL_IDS_26 if tuple(map(int, stamp.split(b"."))) >= (2, 4, 0, 15) else MODEL_IDS
-                            return ids[name]
+                    data = stream.read()
+                if data[:8] == b"ZCRO\x02\x00\x00\x00":
+                    encoded = name.encode("utf-8")
+                    field = len(encoded).to_bytes(8, "little") + encoded
+                    for model_id in (MODEL_IDS[name], MODEL_IDS_26[name]):
+                        encoded_id = model_id.encode("utf-8")
+                        if field + field + len(encoded_id).to_bytes(8, "little") + encoded_id in data:
+                            return model_id
             except OSError:
                 pass
             break
