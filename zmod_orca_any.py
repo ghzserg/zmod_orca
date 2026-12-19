@@ -123,7 +123,7 @@ def installed_model_id(model, version):
     # Если API/файлы недоступны, не подменяем явный ID модели.
     if model in (MODEL_IDS[name], MODEL_IDS_26[name]):
         return model
-    return printer_model_id(name, version)
+    return MODEL_IDS[name]
 
 
 def probe_endpoint(value, port=""):
