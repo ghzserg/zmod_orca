@@ -1203,18 +1203,18 @@ class PresetTests(unittest.TestCase):
                 self.assertEqual(events[-1]["dev_ip"], address)
                 self.assertEqual(events[-1]["dev_type"], plugin.MODEL_IDS["Flashforge Creator 5"])
 
-    def test_discovery_uses_model_ids_for_orca_version(self):
+    def test_discovery_fallback_uses_standard_model_ids(self):
         agent = plugin.ZModAgent()
         self.addCleanup(agent.on_unload)
         events = []
         agent.callbacks["ssdp"] = lambda payload: events.append(json.loads(payload))
-        self.values["printer_model"] = "Flashforge Creator 5 Pro"
-        for version, model_id in (("2.5.3", "Flashforge-Creator-5-Pro"),
-                                  ("2.6.0-dev", "flashforge-flashforge-creator-5-pro")):
-            with self.subTest(version=version):
-                self.version = version
-                self.assertTrue(agent.start_discovery(True, False))
-                self.assertEqual(events[-1]["dev_type"], model_id)
+        for version in ("2.5.3", "2.6.0-dev"):
+            for name, model_id in plugin.MODEL_IDS.items():
+                with self.subTest(version=version, model=name):
+                    self.version = version
+                    self.values["printer_model"] = name
+                    self.assertTrue(agent.start_discovery(True, False))
+                    self.assertEqual(events[-1]["dev_type"], model_id)
 
     def test_required_callbacks_are_registered(self):
         agent = plugin.ZModAgent()
