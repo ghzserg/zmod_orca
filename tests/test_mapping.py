@@ -1304,3 +1304,126 @@ class PresetTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SpoolmanPresetTests(unittest.TestCase):
+    def setUp(self):
+        self.slots = {
+            1: {"loaded": True, "material": "PLA", "color": "112233FF", "spool": 32},
+            2: {"loaded": False, "material": "PLA", "color": "112233FF", "spool": 12},
+            3: {"loaded": True, "material": "PLA", "color": "445566FF", "spool": "029"},
+        }
+        self.rows = [("Generic PLA", "PLA", "112233"), ("Generic PLA", "PLA", "445566")]
+        self.presets = [("(#032) Scarlet", "PLA"), ("(#29) Blue", "PLA"), ("(#12) Empty", "PLA")]
+
+    def test_map_by_unique_colour_and_material_not_project_index(self):
+        self.assertEqual(plugin.spoolman_presets(self.slots, self.rows[::-1], self.presets),
+                         {1: "(#29) Blue", 2: "(#032) Scarlet"})
+
+    def test_missing_duplicate_and_wrong_material_are_skipped(self):
+        for value in (None, 0, False, "unknown"):
+            self.slots[1]["spool"] = value
+            self.assertEqual(plugin.spoolman_presets(self.slots, self.rows, self.presets), {2: "(#29) Blue"})
+        self.slots[1]["spool"] = 32
+        self.assertEqual(plugin.spoolman_presets(self.slots, self.rows,
+                         self.presets + [("(#32) duplicate", "PLA")]), {2: "(#29) Blue"})
+        self.assertEqual(plugin.spoolman_presets(self.slots, self.rows, [("(#32) PETG", "PETG")]), {})
+
+    def test_ambiguous_colours_and_duplicate_project_slots(self):
+        self.slots[3]["color"] = "112233FF"
+        self.assertEqual(plugin.spoolman_presets(self.slots, self.rows, self.presets), {})
+        self.slots[3]["color"] = "445566FF"
+        self.assertEqual(plugin.spoolman_presets(self.slots, self.rows + self.rows[:1], self.presets),
+                         {2: "(#29) Blue"})
+
+    def test_native_overwrite_preserves_physical_holes_and_duplicate_colours(self):
+        self.slots[3]["color"] = "112233FF"
+        rows = [self.rows[0]] * 3
+        self.assertEqual(plugin.spoolman_presets(self.slots, rows, self.presets, overwrite=True),
+                         {1: "(#032) Scarlet", 3: "(#29) Blue"})
+        self.assertEqual(plugin.spoolman_presets(self.slots, rows[:2], self.presets, overwrite=True), {})
+
+    def test_already_selected(self):
+        self.rows[0] = ("(#032) Scarlet", "PLA", "112233")
+        self.assertEqual(plugin.spoolman_presets(self.slots, self.rows, self.presets), {2: "(#29) Blue"})
+
+    def run_action(self, native=False, answer="yes", sync_result=None, device_name="Z-Mod 192.0.2.10:7125"):
+        identity = ("C5", "Flashforge Creator 5", "192.0.2.10", "7125", "zmod", "")
+        rows = list(self.rows)
+        presets = [types.SimpleNamespace(name=name, is_user=lambda: True, is_visible=True,
+                   is_compatible=True, config_value=lambda key, material=material: material)
+                   for name, material in self.presets]
+        collection = types.SimpleNamespace(size=lambda: len(presets), preset=presets.__getitem__)
+        def select(slot, name):
+            def commit():
+                rows[slot - 1] = (name, rows[slot - 1][1], "FFFFFF" if native else rows[slot - 1][2])
+            return types.SimpleNamespace(commit=commit)
+        editor = types.SimpleNamespace(begin_update=MagicMock(side_effect=select))
+        host = types.SimpleNamespace(preset=types.SimpleNamespace(filament=editor),
+            preset_bundle=lambda: types.SimpleNamespace(filaments=collection),
+            ui=types.SimpleNamespace(message=MagicMock(return_value=answer)),
+            model=lambda: types.SimpleNamespace(object_count=lambda: 1))
+        calls = []
+        if native:
+            def call(name, args=None):
+                calls.append((name, args))
+                if name == "printer_status":
+                    return {"connected": True, "name": device_name}
+                if name == "preferences_get":
+                    return {"items": [{"key": "sync_ams_filament_mode", "value": "0"}]}
+                if name == "filament_sync_ams":
+                    return sync_result if sync_result is not None else {"mode": "map", "filaments": [{"filament_slot": i, "preset": row[0], "colour": "#" + row[2]} for i, row in enumerate(rows, 1)]}
+                if name == "filament_set_colour":
+                    i = args["filament_slot"] - 1
+                    rows[i] = (*rows[i][:2], args["colour"][1:])
+                    return {"colour": args["colour"]}
+                raise AssertionError(name)
+            host.tools = types.SimpleNamespace(call=call, list=lambda: [
+                {"name": name} for name in ("printer_status", "preferences_get", "filament_sync_ams", "filament_set_colour")])
+        with patch.object(plugin.orca, "host", host), \
+                patch.object(plugin.orca, "ExecutionResult", types.SimpleNamespace(
+                    success=lambda msg: (True, msg), failure=lambda code, msg: (False, msg)), create=True), \
+                patch.object(plugin.orca, "PluginResult", types.SimpleNamespace(RecoverableError=1), create=True), \
+                patch.object(plugin, "spoolman_project", side_effect=lambda: (identity, list(rows))), \
+                patch.object(plugin, "Moonraker"), patch.object(plugin, "read_slots", return_value=self.slots):
+            result = plugin.SyncSpoolmanPresets().execute()
+        return result, editor.begin_update, calls, rows
+
+    def test_legacy_manual_uses_no_native_api(self):
+        result, select, calls, rows = self.run_action()
+        self.assertTrue(result[0], result)
+        self.assertEqual(calls, [])
+        self.assertEqual(select.call_count, 2)
+        self.assertEqual(rows[1], ("(#29) Blue", "PLA", "445566"))
+
+    def test_main_synchronizes_then_restores_colours(self):
+        result, select, calls, rows = self.run_action(native=True)
+        self.assertTrue(result[0], result)
+        self.assertEqual(calls[2], ("filament_sync_ams", {"mode": "map"}))
+        self.assertEqual(calls[3], ("filament_set_colour", {"filament_slot": 1, "colour": "#112233"}))
+        self.assertEqual(select.call_count, 2)
+        self.assertEqual(rows[1], ("(#29) Blue", "PLA", "445566"))
+
+    def test_cancel_wrong_printer_and_pending_sync_do_not_select(self):
+        for kwargs in ({"answer": "no"}, {"native": True, "device_name": "other"},
+                       {"native": True, "sync_result": {"status": "running", "job": "123"}}):
+            with self.subTest(kwargs=kwargs):
+                _, select, _, rows = self.run_action(**kwargs)
+                select.assert_not_called()
+                self.assertEqual(rows, self.rows)
+
+    def test_project_snapshot_uses_worker_safe_model_id_and_project_colours(self):
+        printer = types.SimpleNamespace(name="C5", config_value={
+            "printer_model": "Flashforge Creator 5", "print_host": "192.0.2.10",
+            "printhost_port": "7125", "printer_agent": "zmod"}.get)
+        preset = types.SimpleNamespace(config_value=lambda key: "PLA")
+        bundle = types.SimpleNamespace(current_printer_preset=lambda: printer,
+            current_filament_preset_names=lambda: ["Generic PLA", "Generic PLA"],
+            full_config_value=lambda key: '"#112233";#445566',
+            filaments=types.SimpleNamespace(find_preset=lambda name: preset))
+        host = types.SimpleNamespace(preset_bundle=lambda: bundle,
+            model=lambda: types.SimpleNamespace(id=lambda: 42))
+        with patch.object(plugin.orca, "host", host):
+            identity, rows = plugin.spoolman_project()
+        self.assertEqual(identity, ("C5", "Flashforge Creator 5", "192.0.2.10", "7125", "zmod", 42))
+        self.assertEqual(rows, self.rows)

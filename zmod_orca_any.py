@@ -1380,6 +1380,158 @@ class ConfigureZModGcode(orca.script.ScriptPluginCapabilityBase):
 
 
 
+def spool_number(value):
+    # Spoolman ID — положительное целое, не filament_id Orca.
+    value = str(value)
+    return value.lstrip("0") if re.fullmatch(r"[0-9]+", value) else ""
+
+
+def spoolman_presets(slots, rows, presets, overwrite=False):
+    # В режиме Mapping номера проекта не совпадают с физическими слотами.
+    # Не угадываем по номеру, одинаковому цвету или частичному совпадению материала.
+    planned = {}
+    # При полной перезаписи пустые физические слоты Z-Mod передаются как placeholders.
+    # Если число и порядок не подтверждаются, используем только однозначные совпадения.
+    direct = overwrite and len(rows) == len(slots) and all(
+        not data["loaded"] or rows[slot - 1][1:] == (data["material"], data["color"][:6])
+        for slot, data in slots.items())
+    for index, (name, material, color) in enumerate(rows, 1):
+        if direct:
+            if not slots[index]["loaded"]:
+                continue
+            spool = spool_number(slots[index]["spool"])
+        else:
+            matching = [data for data in slots.values() if data["loaded"]
+                        and data["material"] == material and data["color"] == color + "FF"]
+            if len(matching) != 1 or sum(row[1:] == (material, color) for row in rows) != 1:
+                continue
+            spool = spool_number(matching[0]["spool"])
+        if not spool:
+            continue
+        candidates = [preset_name for preset_name, preset_material in presets
+                      if preset_material == material
+                      and (match := re.match(r"^\(#([0-9]+)\)", preset_name))
+                      and spool_number(match[1]) == spool]
+        if len(candidates) == 1 and candidates[0] != name:
+            planned[index] = candidates[0]
+    return planned
+
+
+def spoolman_project():
+    bundle = orca.host.preset_bundle()
+    printer = bundle.current_printer_preset()
+    fields = tuple(str(printer.config_value(key) or "").strip('"')
+                   for key in ("printer_model", "print_host", "printhost_port", "printer_agent"))
+    names = bundle.current_filament_preset_names()
+    colors = str(bundle.full_config_value("filament_colour") or "").split(";")
+    if len(names) != len(colors):
+        raise ValueError("Cannot determine the project filament colours.")
+    rows = []
+    for name, color in zip(names, colors):
+        preset = bundle.filaments.find_preset(name)
+        material = str(preset.config_value("filament_type") or "").strip('"').upper() if preset else ""
+        color = color.strip('"').lstrip("#").upper()
+        rows.append((name, material, color if re.fullmatch(r"[0-9A-F]{6}", color) else ""))
+    return (printer.name, *fields, orca.host.model().id()), rows
+
+
+class SyncSpoolmanPresets(orca.script.ScriptPluginCapabilityBase):
+    def get_name(self):
+        return "Sync Spoolman presets"
+
+    def execute(self):
+        try:
+            editor = getattr(getattr(orca.host, "preset", None), "filament", None)
+            if not callable(getattr(editor, "begin_update", None)):
+                raise ValueError("This OrcaSlicer build does not support filament preset selection.")
+            identity, rows = spoolman_project()
+            _, model, host, port, agent, _ = identity
+            if not printer_model_id(model) or agent != AGENT_ID or not host:
+                raise ValueError("Select a Z-Mod printer profile with a configured address.")
+            endpoint = probe_endpoint(host, port)
+            client = Moonraker(*endpoint)
+            slots = read_slots(client.status())
+            if not any(data["loaded"] and spool_number(data["spool"]) for data in slots.values()):
+                return orca.ExecutionResult.success("No loaded Spoolman spools found.")
+            if spoolman_project() != (identity, rows):
+                raise RuntimeError("Project changed; run the action again.")
+
+            tools = getattr(orca.host, "tools", None)
+            commands = {entry["name"] for entry in tools.list()} if callable(getattr(tools, "list", None)) else set()
+            native = callable(getattr(tools, "call", None)) and {
+                "filament_sync_ams", "filament_set_colour", "printer_status", "preferences_get"} <= commands
+            ui = orca.host.ui
+            mode = None
+            if native:
+                proposed_mode = "map" if orca.host.model().object_count() else "overwrite"
+                if ui.message(f"Synchronize filaments from {endpoint_address(*endpoint)} ({proposed_mode}) first?\n"
+                              "No: select Spoolman presets after manual synchronization.",
+                              self.get_name(), "yes_no", "question") == "yes":
+                    mode = proposed_mode
+            if mode:
+                # Не синхронизируем другой принтер той же модели.
+                device = tools.call("printer_status")
+                if not device.get("connected") or device.get("name") != "Z-Mod " + endpoint_address(*endpoint):
+                    raise ValueError("Connect the configured Z-Mod printer on the Device tab first.")
+                if spoolman_project() != (identity, rows) or read_slots(client.status()) != slots:
+                    raise RuntimeError("Project or printer slots changed; run the action again.")
+                settings = tools.call("preferences_get", {"keys": ["sync_ams_filament_mode"]})
+                if not any(item["key"] == "sync_ams_filament_mode" and str(item["value"]) == "0"
+                           for item in settings.get("items", [])):
+                    raise ValueError("Set OrcaSlicer filament sync mode to Filament & Color first.")
+                result = tools.call("filament_sync_ams", {"mode": mode})
+                if result.get("mode") != mode or not isinstance(result.get("filaments"), list):
+                    raise RuntimeError("Native sync did not finish; check OrcaSlicer before retrying.")
+                current_identity, rows = spoolman_project()
+                if (current_identity != identity or read_slots(client.status()) != slots
+                        or [(entry["filament_slot"], entry["preset"], entry.get("colour", "").upper())
+                            for entry in result["filaments"]] !=
+                        [(slot, row[0], "#" + row[2]) for slot, row in enumerate(rows, 1)]):
+                    raise RuntimeError("Project or printer slots changed during synchronization.")
+
+            collection = orca.host.preset_bundle().filaments
+            presets = []
+            for index in range(collection.size()):
+                preset = collection.preset(index)
+                if preset.is_user() and preset.is_compatible and preset.is_visible:
+                    presets.append((preset.name, str(preset.config_value("filament_type") or "").strip('"').upper()))
+            planned = spoolman_presets(slots, rows, presets, mode == "overwrite")
+            if not planned:
+                return orca.ExecutionResult.success("No unique matching Spoolman presets to select.")
+            preview = "\n".join(f"{slot}: {name}" for slot, name in planned.items())
+            prompt = ("" if mode else "Synchronize filaments manually first (Filament & Color).\n") + (
+                      f"Use these Spoolman presets from {endpoint_address(*endpoint)}?\n\n{preview}\n\n"
+                      f"Other project slots: {len(rows) - len(planned)} unchanged. Slice again after applying.")
+            if ui.message(prompt, self.get_name(), "yes_no", "question") != "yes":
+                return orca.ExecutionResult.success("No Spoolman presets changed.")
+            if native and not mode:
+                # Запрос разрешения до изменения профилей, если позже потребуется восстановить цвет.
+                tools.call("printer_status")
+            if spoolman_project() != (identity, rows) or read_slots(client.status()) != slots:
+                raise RuntimeError("Project or printer slots changed; run the action again.")
+            for slot, name in planned.items():
+                if spoolman_project() != (identity, rows) or read_slots(client.status()) != slots:
+                    raise RuntimeError("Project or printer slots changed; stop selecting presets.")
+                editor.begin_update(slot, name).commit()
+                _, material, color = rows[slot - 1]
+                updated_identity, updated = spoolman_project()
+                if (updated_identity != identity or len(updated) != len(rows)
+                        or updated[:slot - 1] != rows[:slot - 1] or updated[slot:] != rows[slot:]
+                        or updated[slot - 1][:2] != (name, material)):
+                    raise RuntimeError("Project changed; stop selecting presets.")
+                if native and updated[slot - 1][2] != color:
+                    # Выбор профиля в main может заменить уже синхронизированный цвет.
+                    result = tools.call("filament_set_colour", {"filament_slot": slot, "colour": "#" + color})
+                    if result.get("colour", "").upper() != "#" + color:
+                        raise RuntimeError("Could not restore the synced filament colour.")
+                rows[slot - 1] = (name, material, color)
+                if spoolman_project() != (identity, rows):
+                    raise RuntimeError("Preset or colour changed unexpectedly; check the project.")
+            return orca.ExecutionResult.success(f"Selected {len(planned)} Spoolman presets. Slice again.")
+        except Exception as exc:
+            return orca.ExecutionResult.failure(orca.PluginResult.RecoverableError, str(exc))
+
+
 # Формат заголовков совместим с ghzserg/zmod_preprocess.
 def insert_gcode_bytes(stream, offset, data, cancelled=None):
     # Сдвигаем хвост с конца, не загружая G-code целиком в память.
@@ -1570,3 +1722,4 @@ class ZModPlugin(orca.base):
         orca.request_permissions(fs_read=[os.path.join(root, "orcaslicer_model", "*")], threading=True)
         orca.register_capability(ZModAgent)
         orca.register_capability(ConfigureZModGcode)
+        orca.register_capability(SyncSpoolmanPresets)

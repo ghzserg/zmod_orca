@@ -22,6 +22,7 @@ Experimental release: basic integration tested on Creator 5 Pro; other models an
 - Physical tool selection, filament load/unload and slot refresh on supported multicolor printers.
 - Auto Refill group display for matching native filament types and colors on Creator 5 / Pro and AD5X with IFS. Automatic replacement is handled by the firmware; the plugin does not change the mode.
 - No automatic repeat of print-start requests after a timeout.
+- [Spoolman presets](docs/spoolman.md).
 
 ## Installation
 
