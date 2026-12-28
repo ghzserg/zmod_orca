@@ -1389,6 +1389,28 @@ class SpoolmanPresetTests(unittest.TestCase):
             result = plugin.SyncSpoolmanPresets().execute()
         return result, editor.begin_update, calls, rows
 
+    def test_tools_permission_only_on_builds_with_tools(self):
+        for native in (False, True):
+            host = types.SimpleNamespace()
+            if native:
+                host.tools = types.SimpleNamespace()
+            with self.subTest(native=native), patch.object(plugin.orca, "host", host), \
+                    patch.object(plugin.orca, "request_permissions", create=True) as request, \
+                    patch.object(plugin.orca, "register_capability", create=True):
+                plugin.ZModPlugin().register_capabilities()
+                request.assert_called_once()
+                self.assertIs(request.call_args.kwargs.get("tools"), True if native else None)
+                self.assertTrue(request.call_args.kwargs["threading"])
+                self.assertTrue(request.call_args.kwargs["fs_read"])
+
+    def test_map_with_objects_skips_identical_spools(self):
+        self.slots[3]["color"] = self.slots[1]["color"]
+        result, select, calls, rows = self.run_action(native=True)
+        self.assertTrue(result[0], result)
+        self.assertEqual(calls[-1], ("filament_sync_ams", {"mode": "map"}))
+        select.assert_not_called()
+        self.assertEqual(rows, self.rows)
+
     def test_legacy_manual_uses_no_native_api(self):
         result, select, calls, rows = self.run_action()
         self.assertTrue(result[0], result)
