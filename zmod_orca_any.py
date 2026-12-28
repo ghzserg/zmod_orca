@@ -1719,7 +1719,11 @@ class ZModPlugin(orca.base):
         root = tempfile.gettempdir().rstrip("/\\")
         if hasattr(os, "getuid"):
             root = os.path.join(root, f"orcaslicer_{os.getuid()}")
-        orca.request_permissions(fs_read=[os.path.join(root, "orcaslicer_model", "*")], threading=True)
+        # В OrcaSlicer 2.5.4 нет orca.host.tools и аргумента tools.
+        permissions = dict(fs_read=[os.path.join(root, "orcaslicer_model", "*")], threading=True)
+        if hasattr(orca.host, "tools"):
+            permissions["tools"] = True
+        orca.request_permissions(**permissions)
         orca.register_capability(ZModAgent)
         orca.register_capability(ConfigureZModGcode)
         orca.register_capability(SyncSpoolmanPresets)
